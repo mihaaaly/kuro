@@ -3,6 +3,20 @@
 `kuro` is a single native binary with no runtime data files required. Packaging should
 ship the binary, man page, license, and the shell wrappers/completions from `contrib/`.
 
+### One-line install
+
+`scripts/install.sh` downloads the latest GitHub release asset for the current platform
+into `~/.local/bin`, falling back to `cargo install --locked --git` when no prebuilt
+binary is available:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh | sh
+```
+
+Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds
+`kuro-<target>.tar.gz` archives for Linux x86_64 and macOS (Intel and Apple Silicon)
+and attaches them to the GitHub release.
+
 ## Build and install
 
 The release profile uses thin LTO, single codegen unit, and symbol stripping for a
@@ -83,7 +97,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Fast terminal-native file manager with asynchronous previews"
 arch=('x86_64' 'aarch64')
-url="https://example.invalid/kuro"
+url="https://github.com/mihaaaly/kuro"
 license=('MIT')
 depends=()
 makedepends=('cargo')
@@ -135,8 +149,8 @@ viewer falls back to metadata.
 ```ruby
 class Kuro < Formula
   desc "Fast terminal-native file manager with asynchronous previews"
-  homepage "https://example.invalid/kuro"
-  url "https://example.invalid/kuro-0.1.0.tar.gz"
+  homepage "https://github.com/mihaaaly/kuro"
+  url "https://github.com/mihaaaly/kuro/archive/refs/tags/v0.1.0.tar.gz"
   sha256 "REPLACE_WITH_ARCHIVE_SHA256"
   license "MIT"
 
