@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fs::{self, FileEntry};
+use crate::preview::PreviewContent;
+use crate::preview::worker::{PreviewResult, PreviewWorker};
 
 /// What the main loop should do after a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +17,6 @@ pub enum Action {
 }
 
 /// All UI-visible state of the file manager.
-#[derive(Debug)]
 pub struct AppState {
     pub cwd: PathBuf,
     pub entries: Vec<FileEntry>,
@@ -24,6 +25,13 @@ pub struct AppState {
     /// Contents of the parent directory, rendered in the left column.
     pub parent_entries: Vec<FileEntry>,
     pub status_error: Option<String>,
+    pub preview: PreviewContent,
+    pub preview_generation: u64,
+    pub preview_scroll: u16,
+    /// Path of the entry the current preview (or pending request) belongs to.
+    pub preview_target: Option<PathBuf>,
+    pub terminal_height: u16,
+    worker: Option<PreviewWorker>,
 }
 
 impl AppState {
@@ -38,6 +46,12 @@ impl AppState {
             show_hidden: false,
             parent_entries: Vec::new(),
             status_error: None,
+            preview: PreviewContent::Empty,
+            preview_generation: 0,
+            preview_scroll: 0,
+            preview_target: None,
+            terminal_height: 24,
+            worker: None,
         };
         if !app.load_dir(start.clone(), None)
             && let Ok(cwd) = std::env::current_dir()
@@ -54,6 +68,55 @@ impl AppState {
         self.entries.get(self.selected)
     }
 
+    /// Attaches the background preview worker and requests a preview for the
+    /// current selection.
+    pub fn attach_preview_worker(&mut self, worker: PreviewWorker) {
+        self.worker = Some(worker);
+        self.preview_target = None;
+        self.request_preview();
+    }
+
+    /// Applies a worker result if it belongs to the latest generation.
+    /// Returns false for stale results, which must be ignored without redraw.
+    pub fn apply_preview_result(&mut self, result: PreviewResult) -> bool {
+        if result.generation != self.preview_generation {
+            return false;
+        }
+        self.preview = result.content;
+        self.preview_scroll = 0;
+        true
+    }
+
+    /// Updates the cached terminal height (used for half-page scrolling).
+    pub fn set_terminal_height(&mut self, height: u16) {
+        self.terminal_height = height;
+        self.preview_scroll = self.preview_scroll.min(self.max_preview_scroll());
+    }
+
+    /// Scrolls the preview pane by half a page.
+    pub fn scroll_preview(&mut self, down: bool) {
+        let step = self.preview_scroll_step();
+        let next = if down {
+            self.preview_scroll.saturating_add(step)
+        } else {
+            self.preview_scroll.saturating_sub(step)
+        };
+        self.preview_scroll = next.min(self.max_preview_scroll());
+    }
+
+    fn preview_inner_height(&self) -> u16 {
+        self.terminal_height.saturating_sub(3).max(1)
+    }
+
+    fn preview_scroll_step(&self) -> u16 {
+        (self.preview_inner_height() / 2).max(1)
+    }
+
+    pub fn max_preview_scroll(&self) -> u16 {
+        let lines = u16::try_from(self.preview.line_count()).unwrap_or(u16::MAX);
+        lines.saturating_sub(self.preview_inner_height())
+    }
+
     /// Index of `cwd` within `parent_entries`, used to highlight the parent column.
     pub fn parent_selected(&self) -> Option<usize> {
         let name = self.cwd.file_name()?.to_string_lossy();
@@ -65,6 +128,7 @@ impl AppState {
         if !self.entries.is_empty() {
             self.selected = (self.selected + 1) % self.entries.len();
         }
+        self.request_preview();
     }
 
     /// Selects the previous entry, wrapping at the start.
@@ -76,14 +140,17 @@ impl AppState {
                 self.selected - 1
             };
         }
+        self.request_preview();
     }
 
     pub fn select_first(&mut self) {
         self.selected = 0;
+        self.request_preview();
     }
 
     pub fn select_last(&mut self) {
         self.selected = self.entries.len().saturating_sub(1);
+        self.request_preview();
     }
 
     /// Navigates into the selected directory, if any. Returns true on success.
@@ -128,6 +195,7 @@ impl AppState {
                     .min(self.entries.len().saturating_sub(1));
                 self.refresh_parent();
                 self.status_error = None;
+                self.request_preview();
             }
             Err(err) => {
                 self.status_error = Some(format!("{}: {err}", self.cwd.display()));
@@ -141,6 +209,12 @@ impl AppState {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Action::Quit;
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_preview(true);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_preview(false);
             }
             KeyCode::Char('j') | KeyCode::Down => self.select_next(),
             KeyCode::Char('k') | KeyCode::Up => self.select_previous(),
@@ -170,11 +244,37 @@ impl AppState {
                     .min(self.entries.len().saturating_sub(1));
                 self.refresh_parent();
                 self.status_error = None;
+                self.request_preview();
                 true
             }
             Err(err) => {
                 self.status_error = Some(format!("{}: {err}", target.display()));
                 false
+            }
+        }
+    }
+
+    /// Requests a preview for the selected entry if the target changed.
+    /// Identical targets keep their existing content and scroll position.
+    fn request_preview(&mut self) {
+        let target_entry = self.selected_entry().cloned();
+        let target_path = target_entry.as_ref().map(|entry| entry.path.clone());
+        if target_path == self.preview_target {
+            return;
+        }
+        self.preview_target = target_path;
+        self.preview_scroll = 0;
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        match target_entry {
+            Some(entry) => {
+                self.preview_generation = worker.request(&entry);
+                self.preview = PreviewContent::Loading;
+            }
+            None => {
+                self.preview_generation = worker.cancel_pending();
+                self.preview = PreviewContent::Empty;
             }
         }
     }
@@ -205,6 +305,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    use ratatui::text::Line;
+
+    use crate::preview::PreviewRegistry;
     use tempfile::TempDir;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -332,5 +436,90 @@ mod tests {
             Action::Quit
         );
         assert_eq!(app.handle_key(key(KeyCode::Char('j'))), Action::Continue);
+    }
+
+    #[test]
+    fn preview_scrolling_is_half_page_and_clamped() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = AppState::new(tmp.path());
+        app.preview = PreviewContent::Text {
+            lines: (0..100).map(|i| Line::raw(format!("line {i}"))).collect(),
+            truncated: false,
+        };
+        app.set_terminal_height(25); // inner height 22 -> step 11, max scroll 78
+        assert_eq!(app.max_preview_scroll(), 78);
+
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.preview_scroll, 11);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.preview_scroll, 22);
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.preview_scroll, 11);
+        for _ in 0..20 {
+            app.handle_key(ctrl('d'));
+        }
+        assert_eq!(app.preview_scroll, 78);
+        for _ in 0..20 {
+            app.handle_key(ctrl('u'));
+        }
+        assert_eq!(app.preview_scroll, 0);
+    }
+
+    #[test]
+    fn stale_preview_results_are_ignored() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = AppState::new(tmp.path());
+        app.preview_generation = 5;
+        app.preview = PreviewContent::Loading;
+
+        let stale = PreviewResult {
+            generation: 4,
+            content: PreviewContent::Error("stale".to_string()),
+        };
+        assert!(!app.apply_preview_result(stale));
+        assert!(matches!(app.preview, PreviewContent::Loading));
+
+        let fresh = PreviewResult {
+            generation: 5,
+            content: PreviewContent::Error("fresh".to_string()),
+        };
+        assert!(app.apply_preview_result(fresh));
+        assert!(matches!(&app.preview, PreviewContent::Error(msg) if msg == "fresh"));
+    }
+
+    #[test]
+    fn attached_worker_delivers_text_preview() {
+        let tmp = fixture();
+        let mut app = AppState::new(tmp.path());
+        let worker = PreviewWorker::spawn(PreviewRegistry::new());
+        let results = worker.results().clone();
+        app.attach_preview_worker(worker);
+
+        // "alpha" directory is selected first; move to zeta.txt (last entry).
+        app.select_last();
+        assert!(matches!(app.preview, PreviewContent::Loading));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let result = results
+                .recv_timeout(remaining)
+                .expect("worker should deliver a preview");
+            if app.apply_preview_result(result) {
+                break;
+            }
+        }
+        match &app.preview {
+            PreviewContent::Text { lines, .. } => {
+                let text: String = lines
+                    .iter()
+                    .flat_map(|line| line.spans.iter())
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert_eq!(text, "data");
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
     }
 }

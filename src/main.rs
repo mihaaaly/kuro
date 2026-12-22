@@ -3,15 +3,19 @@
 mod app;
 mod event;
 mod fs;
+mod preview;
 mod ui;
 
 use std::io;
 use std::path::PathBuf;
 
+use crossbeam_channel::Receiver;
 use ratatui::DefaultTerminal;
 
 use crate::app::{Action, AppState};
-use crate::event::{AppEvent, read_event};
+use crate::event::AppEvent;
+use crate::preview::PreviewRegistry;
+use crate::preview::worker::{PreviewResult, PreviewWorker};
 
 fn main() -> io::Result<()> {
     let start = std::env::args_os()
@@ -25,16 +29,56 @@ fn main() -> io::Result<()> {
     result
 }
 
+enum Flow {
+    Continue,
+    Quit,
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut AppState) -> io::Result<()> {
+    app.set_terminal_height(terminal.size()?.height);
+    let input_rx = event::spawn_input_thread()?;
+    let worker = PreviewWorker::spawn(PreviewRegistry::new());
+    let result_rx = worker.results().clone();
+    app.attach_preview_worker(worker);
+
     loop {
         terminal.draw(|frame| ui::render(frame, app))?;
-        match read_event()? {
-            AppEvent::Input(key) => {
-                if app.handle_key(key) == Action::Quit {
-                    return Ok(());
+        if let Flow::Quit = wait_for_update(&input_rx, &result_rx, app) {
+            return Ok(());
+        }
+    }
+}
+
+/// Blocks until an input, resize, or fresh preview result changes app state.
+fn wait_for_update(
+    input_rx: &Receiver<AppEvent>,
+    result_rx: &Receiver<PreviewResult>,
+    app: &mut AppState,
+) -> Flow {
+    loop {
+        crossbeam_channel::select! {
+            recv(input_rx) -> message => match message {
+                Ok(AppEvent::Input(key)) => {
+                    return if app.handle_key(key) == Action::Quit {
+                        Flow::Quit
+                    } else {
+                        Flow::Continue
+                    };
                 }
-            }
-            AppEvent::Resize(_, _) => {}
+                Ok(AppEvent::Resize(_, height)) => {
+                    app.set_terminal_height(height);
+                    return Flow::Continue;
+                }
+                Err(_) => return Flow::Quit,
+            },
+            recv(result_rx) -> message => {
+                if let Ok(result) = message
+                    && app.apply_preview_result(result)
+                {
+                    return Flow::Continue;
+                }
+                // Stale preview result: ignore without redrawing.
+            },
         }
     }
 }

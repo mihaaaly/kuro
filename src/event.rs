@@ -2,6 +2,7 @@
 
 use std::io;
 
+use crossbeam_channel::{Receiver, unbounded};
 use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 
 /// Events consumed by the main loop.
@@ -23,17 +24,23 @@ impl AppEvent {
     }
 }
 
-/// Blocks until the next meaningful terminal event arrives.
-///
-/// Blocking here is what keeps idle CPU at zero: the loop only wakes on input
-/// or resize.
-pub fn read_event() -> io::Result<AppEvent> {
-    loop {
-        let raw = event::read()?;
-        if let Some(event) = AppEvent::from_terminal_event(raw) {
-            return Ok(event);
-        }
-    }
+/// Spawns a thread that blocks on terminal input and forwards meaningful
+/// events through a channel. The main loop selects on this channel alongside
+/// preview results, so it wakes only when something actually happened.
+pub fn spawn_input_thread() -> io::Result<Receiver<AppEvent>> {
+    let (tx, rx) = unbounded();
+    std::thread::Builder::new()
+        .name("input-reader".into())
+        .spawn(move || {
+            while let Ok(raw) = event::read() {
+                if let Some(event) = AppEvent::from_terminal_event(raw)
+                    && tx.send(event).is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
 }
 
 #[cfg(test)]

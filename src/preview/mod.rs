@@ -1,0 +1,167 @@
+//! Preview abstraction: content model, previewer trait, and registry.
+
+pub mod dir;
+pub mod text;
+pub mod worker;
+
+use std::path::PathBuf;
+
+use ratatui::text::Line;
+
+use crate::fs::FileEntry;
+
+/// Maximum number of entries rendered for a directory preview.
+pub const MAX_DIR_PREVIEW_ENTRIES: usize = 200;
+
+/// Metadata shown for binary or otherwise un-previewable entries.
+#[derive(Debug, Clone)]
+pub struct MetadataInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mode: u32,
+}
+
+impl MetadataInfo {
+    pub fn from_entry(entry: &FileEntry, kind: &str) -> Self {
+        Self {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            kind: kind.to_string(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            mode: entry.mode,
+        }
+    }
+}
+
+/// Completed preview content, produced on the preview worker thread.
+#[derive(Debug, Clone)]
+pub enum PreviewContent {
+    /// No entry is selected.
+    Empty,
+    /// A preview has been requested and is being built.
+    Loading,
+    Directory {
+        entries: Vec<FileEntry>,
+        truncated: bool,
+    },
+    Text {
+        lines: Vec<Line<'static>>,
+        truncated: bool,
+    },
+    Metadata(MetadataInfo),
+    Error(String),
+}
+
+impl PreviewContent {
+    /// Number of lines this content renders as, used to clamp scrolling.
+    pub fn line_count(&self) -> usize {
+        match self {
+            Self::Empty | Self::Loading | Self::Error(_) => 1,
+            Self::Metadata(_) => 6,
+            Self::Directory {
+                entries, truncated, ..
+            } => entries.len() + usize::from(*truncated),
+            Self::Text { lines, truncated } => lines.len() + usize::from(*truncated),
+        }
+    }
+}
+
+/// A preview provider. Implementations must be cheap to call from the worker
+/// thread and must never run on the UI thread.
+pub trait Previewer: Send + Sync {
+    fn can_handle(&self, entry: &FileEntry) -> bool;
+    fn preview(&self, entry: &FileEntry) -> PreviewContent;
+}
+
+/// Ordered set of previewers; the first one that can handle an entry wins.
+pub struct PreviewRegistry {
+    previewers: Vec<Box<dyn Previewer>>,
+}
+
+impl PreviewRegistry {
+    /// Default registry for milestone 2: directory and text previews.
+    pub fn new() -> Self {
+        let mut registry = Self {
+            previewers: Vec::new(),
+        };
+        // `register` inserts at the front, so add lower priority first.
+        registry.register(Box::new(text::TextPreviewer::new()));
+        registry.register(Box::new(dir::DirPreviewer));
+        registry
+    }
+
+    /// Registers a previewer with higher priority than existing ones.
+    pub fn register(&mut self, previewer: Box<dyn Previewer>) {
+        self.previewers.insert(0, previewer);
+    }
+
+    /// Produces preview content for `entry`, falling back to metadata.
+    pub fn preview(&self, entry: &FileEntry) -> PreviewContent {
+        for previewer in &self.previewers {
+            if previewer.can_handle(entry) {
+                return previewer.preview(entry);
+            }
+        }
+        let kind = if entry.is_dir { "Directory" } else { "File" };
+        PreviewContent::Metadata(MetadataInfo::from_entry(entry, kind))
+    }
+}
+
+impl Default for PreviewRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn entry(name: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            path: PathBuf::from("/nonexistent").join(name),
+            is_dir,
+            size: 0,
+            mode: 0o644,
+        }
+    }
+
+    #[test]
+    fn registry_dispatches_to_matching_previewer() {
+        let registry = PreviewRegistry::new();
+        let dir = registry.preview(&entry("some-dir", true));
+        assert!(matches!(
+            dir,
+            PreviewContent::Directory { .. } | PreviewContent::Error(_)
+        ));
+
+        let missing = registry.preview(&entry("missing.txt", false));
+        assert!(matches!(missing, PreviewContent::Error(_)));
+    }
+
+    #[test]
+    fn registered_previewer_takes_priority() {
+        struct MarkerPreviewer;
+        impl Previewer for MarkerPreviewer {
+            fn can_handle(&self, entry: &FileEntry) -> bool {
+                !entry.is_dir
+            }
+            fn preview(&self, entry: &FileEntry) -> PreviewContent {
+                PreviewContent::Error(format!("marker:{}", entry.name))
+            }
+        }
+
+        let mut registry = PreviewRegistry::new();
+        registry.register(Box::new(MarkerPreviewer));
+        match registry.preview(&entry("file.txt", false)) {
+            PreviewContent::Error(message) => assert_eq!(message, "marker:file.txt"),
+            other => panic!("unexpected preview: {other:?}"),
+        }
+    }
+}
