@@ -1,50 +1,135 @@
-# Architecture
+# Architecture — Full Terminal File Manager
 
-## Scope (MVP) & Non-Goals
+## Goal & Terminal-Only Policy
 
-**MVP Scope:**
-- 3-column TUI layout: parent directory | current directory | preview pane.
-- Vim-style navigation (`j/k/h/l`, arrow keys, `g/G`, toggle hidden files with `.`).
-- Asynchronous previews with generation-ID cancellation:
-  - Directory (entry list)
-  - Code and plain text (syntax highlighting)
-  - Images (Kitty / Sixel / iTerm2 protocol detection + Unicode half-block fallback)
-  - Binary / unknown files (metadata: size, permissions, MIME/type)
-- Core file operations: create, rename, copy, move, delete (with confirmation).
-- Open files in `$EDITOR` (cleanly releasing and restoring terminal raw mode).
-- Shell directory change on exit via a `--cwd-file <path>` CLI argument.
+kuro is a fast, low-resource, extensible terminal file manager. All file interaction
+happens inside the terminal:
 
-**Non-Goals (do not implement in MVP):**
-- Embedded Lua/WASM plugin engine (use the Rust `Previewer` trait instead, with optional external command previewers later).
-- Tabs, remote filesystems (SFTP/SMB), or an embedded terminal emulator.
-- Video, audio, or PDF previews (future extensions built on the `Previewer` trait).
+- No GUI applications and no automatic desktop openers (`xdg-open`, `open`, etc.).
+- Built-in TUI views handle images, PDFs, archives, hex/binary, metadata, help, and
+  dialogs.
+- Text editing uses the user's terminal `$EDITOR` with managed TUI suspension.
+- External commands are allowed only when explicitly configured as terminal handlers
+  (with TUI suspend/restore) or when they fail safely without taking over the terminal.
+
+## Feature Scope
+
+- 3-column layout: parent | current | preview, plus tabs, navigation history, filter,
+  recursive search, multi-select marks, and responsive narrow-terminal layout.
+- Async previews and viewers with generation-ID cancellation and bounded LRU caches:
+  - Directory listings
+  - Text/code with syntax highlighting, encoding detection, pager/viewer
+  - Images: preview pane + fullscreen terminal viewer (zoom/pan/rotate, EXIF, GIF
+    frames)
+  - PDFs: page rendering in terminal via image protocols, text/metadata fallback
+  - Archives: browse virtual filesystem, preview entries, safe extraction
+  - Binaries: hex/ASCII viewer and metadata
+  - Audio/video: metadata; optional configured terminal player command
+- Complete file operations: create, rename, batch rename, copy, move, delete to trash
+  or permanently, multi-source from marks, permissions/chmod, symlink creation,
+  touch/duplicate, progress/cancel, conflict resolution, undo/redo, clipboard path via
+  OSC 52.
+- Filesystem watcher for external changes; safe handling of special files, symlink
+  cycles, permission errors, and hostile archives/images.
+- Configuration: TOML config, themes with truecolor/256/16 fallbacks, remappable
+  keybindings, generated help, handler registry (internal viewers or configured
+  terminal commands).
+- Shell integration: `--cwd-file`, selection printing modes, caret/select start path,
+  bash/zsh/fish wrappers, completions.
+- Robust terminal lifecycle: panic/signal restore, editor/terminal-command suspend and
+  restore, no DSR-based clears, bounded capability probing, tmux/screen fallbacks.
+
+## Non-Goals
+
+- GUI launchers/openers and desktop integration that leaves the terminal.
+- Embedded Lua/WASM plugin engine (use Rust `Previewer` trait + config handlers).
+- Remote filesystems (SFTP/SMB) and an embedded terminal emulator.
+- Built-in full text editor (terminal `$EDITOR` + internal read-only pager).
+- Built-in video/audio playback (metadata + optional terminal player command).
 
 ## Tech Stack
-- **Language:** Rust (edition 2021 or 2024, current stable toolchain)
-- **TUI:** `ratatui`, `crossterm`
-- **Image previews:** `ratatui-image`, `image` (enable only core format features: `png`, `jpeg`, `webp`, `gif`)
-- **Syntax highlighting:** `syntect`
-- **Concurrency & Caching:** `crossbeam-channel` (or `std::sync::mpsc`), `lru`
-- **CLI arguments:** `clap` (or a minimal `std::env::args` parser if only `--cwd-file` and an optional start path are needed)
 
-## File Structure
+- **Language:** Rust (edition 2024, stable toolchain)
+- **TUI:** `ratatui`, `crossterm`
+- **Previews/Viewers:** `ratatui-image`, `image` (`png`, `jpeg`, `webp`, `gif` only
+  initially; extend deliberately)
+- **Syntax highlighting:** `syntect`
+- **Concurrency & Caching:** `std::thread`, `crossbeam-channel`, `lru`
+- **Config:** `serde` + `toml` (added via `cargo add`)
+- **Watcher:** `notify` (debounced, off the UI thread)
+- **Classification:** extension checks + magic-byte sniffing (`infer` if adopted)
+- **Archives:** `zip`, `tar`, `flate2`, `xz2`, `zstd` (feature-scoped; size/traversal
+  guards mandatory)
+- **PDF:** embedded renderer spike, or optional terminal-safe CLI (`pdftoppm`/
+  `pdftotext`) with metadata/text fallback; no GUI viewers
+- **CLI:** minimal `std::env::args` parser or `clap` only if arguments grow; follow
+  dependency policy
+
+## Concurrency & State Model
+
+- **UI thread:** render + key dispatch + view state only. Never performs file content
+  IO, directory traversal, decode, or highlighting.
+- **Directory worker:** reads/metadata listings with generation cancellation and
+  coalescing; UI receives snapshots.
+- **Preview worker pool:** bounded requests/results; generation ID marks stale work;
+  LRU caches with explicit caps (text/dir 32, images 8, plus per-viewer caps).
+- **Operation worker:** copy/move/delete/extract with progress events and cancellation.
+- **Input thread:** crossterm events with pause/resume gating for `$EDITOR` and
+  configured terminal commands.
+- **Watcher worker:** debounced `notify` events trigger refresh/invalidation.
+- **View stack:** `Browse`, `ImageViewer`, `Pager`, `HexViewer`, `ArchiveView`,
+  `PdfViewer`, `Help`, plus modal dialogs; all event routing goes through `AppState`.
+
+## Memory & Resource Budgets
+
+- Text preview: read ≤ 64 KB (configurable); binary sniff ≤ 8 KB.
+- LRU caps enforced per cache type; image decode pixel limit against bombs.
+- Archive entry extraction caps (bytes/entries/ratio); PDF page cache cap.
+- Bounded channels and coalesced requests to keep memory stable under key repeat.
+- Idle CPU ~0% via event-driven `select!`/`poll`; no busy loops.
+
+## Terminal Lifecycle
+
+- `suspend_tui`/`resume_tui` helper owns raw-mode toggle, alternate screen, input
+  pause/resume, and non-DSR screen clear.
+- Panic hook and SIGINT/SIGTERM handlers restore terminal state.
+- Capability probe (`Picker`) uses a short bounded timeout (250 ms) before halfblocks
+  fallback; never blocks startup for unsupported/tmux-passthrough environments.
+- Viewer graphics are cleared when leaving a view or resizing to avoid artifacts.
+
+## Planned File Structure (evolved from current code)
 
 ```text
 src/
-├── main.rs              # CLI args, terminal init/restore, panic hook, main loop
-├── app.rs               # AppState, state transitions, key dispatch
-├── event.rs             # Unified AppEvent (Input, Resize, PreviewReady, FsOpDone)
+├── main.rs                 # CLI args, terminal init/restore, signals, main loop
+├── app.rs                  # AppState, tabs/history, marks, view stack, key dispatch
+├── event.rs                # Unified AppEvent (Input, Resize, Preview, FsChange, OpProgress)
+├── config.rs               # TOML config, keymaps, themes, handler registry
+├── open.rs                 # FileKind classification + terminal open dispatch
 ├── fs/
-│   ├── mod.rs           # Directory reading, sorting, FileEntry model
-│   └── ops.rs           # Copy, Move, Rename, Delete, Create (decoupled from UI)
+│   ├── mod.rs              # FileEntry model, sorting, filtering, path utils
+│   ├── dir.rs              # Async directory reader worker
+│   ├── ops.rs              # create/rename/copy/move/delete/chmod/symlink/batch
+│   ├── trash.rs            # Freedesktop-style trash handling
+│   ├── undo.rs             # Operation journal and undo/redo
+│   ├── watcher.rs          # Debounced filesystem watcher
+│   └── search.rs           # Incremental filter + recursive search worker
 ├── preview/
-│   ├── mod.rs           # Previewer trait, PreviewRegistry, PreviewContent enum
-│   ├── worker.rs        # Background thread(s), generation-ID cancellation, LRU cache
-│   ├── text.rs          # Text + syntect syntax highlighting (64 KB limit, binary check)
-│   ├── image.rs         # Image decoding + ratatui-image StatefulProtocol preparation
-│   └── dir.rs           # Directory preview
+│   ├── mod.rs              # Previewer trait, registry, PreviewContent, FileKind
+│   ├── worker.rs           # Generation cancellation, bounded channels, LRU caches
+│   ├── text.rs             # Text/encoding/highlight (64 KB cap, 8 KB sniff)
+│   ├── image.rs            # Image decode/resize + viewer protocol prep
+│   ├── hex.rs              # Hex/binary viewer
+│   ├── archive.rs          # Archive listing/preview/extract with guards
+│   ├── pdf.rs              # PDF page rendering/text fallback
+│   ├── media.rs            # Audio/video metadata probing
+│   └── dir.rs              # Directory preview
 └── ui/
-    ├── mod.rs           # 3-column layout + status bar + modal overlay
-    ├── list.rs          # Directory list widget
-    ├── preview.rs       # Preview pane renderer
-    └── modal.rs         # Input / delete confirmation dialog
+    ├── mod.rs              # Layouts, status/tab bar, key hints
+    ├── list.rs             # Lists with marks, scroll indicators, truncation
+    ├── preview.rs          # Preview pane renderer
+    ├── viewer.rs           # Fullscreen image/pager/hex/pdf/archive viewers
+    ├── modal.rs            # Input/confirm/conflict/permission/batch-rename modals
+    ├── help.rs             # Generated keybinding/help overlay
+    └── theme.rs            # Theme application and color fallbacks
+```

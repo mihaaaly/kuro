@@ -9,11 +9,12 @@ mod ui;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crossbeam_channel::Receiver;
 use ratatui::DefaultTerminal;
 use ratatui_image::picker::Picker;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
 use crate::app::{Action, AppState};
 use crate::event::AppEvent;
@@ -59,7 +60,11 @@ fn main() -> io::Result<()> {
     let start = cli
         .start
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
+        timeout_ms: 250,
+        ..Default::default()
+    })
+    .unwrap_or_else(|_| Picker::halfblocks());
     let mut app = AppState::new(&start);
     let mut terminal = ratatui::try_init()?;
     let result = run(&mut terminal, &mut app, picker);
@@ -77,6 +82,7 @@ enum Flow {
     Continue,
     Quit,
     OpenEditor(PathBuf),
+    OpenExternal(PathBuf),
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io::Result<()> {
@@ -96,6 +102,11 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
             Flow::OpenEditor(path) => {
                 suspend_for_editor(terminal, app, &input, &input_rx, &path)?;
             }
+            Flow::OpenExternal(path) => {
+                if let Err(err) = open_external(&path) {
+                    app.status_error = Some(format!("{}: {err}", path.display()));
+                }
+            }
         }
     }
 }
@@ -113,7 +124,10 @@ fn suspend_for_editor(
     let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
     let editor_result = open_in_editor(path);
     *terminal = ratatui::try_init()?;
-    terminal.clear()?;
+    crossterm::execute!(
+        io::stdout(),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+    )?;
     while input_rx.try_recv().is_ok() {}
     input.resume();
 
@@ -123,6 +137,34 @@ fn suspend_for_editor(
     if let Err(err) = editor_result {
         app.status_error = Some(format!("{}: {err}", path.display()));
     }
+    Ok(())
+}
+
+/// Opens a non-text file with the system default application. The child is
+/// reaped on a detached thread so the TUI stays responsive.
+fn open_external(path: &Path) -> io::Result<()> {
+    let opener = std::env::var("OPENER")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "open".to_string()
+            } else {
+                "xdg-open".to_string()
+            }
+        });
+    let mut parts = opener.split_whitespace();
+    let program = parts.next().unwrap_or("xdg-open");
+    let mut child = Command::new(program)
+        .args(parts)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -155,6 +197,7 @@ fn wait_for_update(
                         Action::Continue => Flow::Continue,
                         Action::Quit => Flow::Quit,
                         Action::OpenEditor(path) => Flow::OpenEditor(path),
+                        Action::OpenExternal(path) => Flow::OpenExternal(path),
                     };
                 }
                 Ok(AppEvent::Resize(width, height)) => {

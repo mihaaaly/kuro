@@ -18,6 +18,7 @@ pub enum Action {
     Continue,
     Quit,
     OpenEditor(PathBuf),
+    OpenExternal(PathBuf),
 }
 
 /// Pending file operation waiting to be pasted into another directory.
@@ -285,7 +286,17 @@ impl AppState {
                     if entry.is_dir {
                         self.enter_selected();
                     } else {
-                        return Action::OpenEditor(entry.path.clone());
+                        let path = entry.path.clone();
+                        if image::is_supported_image_path(&path) {
+                            return Action::OpenExternal(path);
+                        }
+                        return match &self.preview {
+                            PreviewContent::Text { .. } => Action::OpenEditor(path),
+                            PreviewContent::Metadata(_) | PreviewContent::Image(_) => {
+                                Action::OpenExternal(path)
+                            }
+                            _ => Action::OpenEditor(path),
+                        };
                     }
                 }
             }
@@ -606,7 +617,7 @@ mod tests {
 
     use ratatui::text::Line;
 
-    use crate::preview::PreviewRegistry;
+    use crate::preview::{MetadataInfo, PreviewRegistry};
     use tempfile::TempDir;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -801,6 +812,43 @@ mod tests {
         assert_eq!(
             app.handle_key(key(KeyCode::Enter)),
             Action::OpenEditor(expected)
+        );
+    }
+
+    #[test]
+    fn enter_opens_images_and_binaries_externally() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("image.png"), b"not-a-real-image").unwrap();
+        fs::write(tmp.path().join("data.bin"), b"\0binary").unwrap();
+        fs::write(tmp.path().join("notes.txt"), b"hello").unwrap();
+        let mut app = AppState::new(tmp.path());
+
+        // Images open externally based on extension even before decoding.
+        app.select_next(); // image.png
+        assert_eq!(app.selected_entry().unwrap().name, "image.png");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::OpenExternal(tmp.path().join("image.png"))
+        );
+
+        // Binary files classified by the previewer also open externally.
+        app.select_first(); // data.bin
+        let entry = app.selected_entry().unwrap().clone();
+        app.preview = PreviewContent::Metadata(MetadataInfo::from_entry(&entry, "Binary file"));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::OpenExternal(tmp.path().join("data.bin"))
+        );
+
+        // Text previews keep opening in $EDITOR.
+        app.select_last(); // notes.txt
+        app.preview = PreviewContent::Text {
+            lines: vec![Line::raw("hello")],
+            truncated: false,
+        };
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::OpenEditor(tmp.path().join("notes.txt"))
         );
     }
 
