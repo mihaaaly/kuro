@@ -39,23 +39,40 @@ workers and bounded resource usage.
 
 ## Installation
 
-### Requirements
+### Quick install
+
+Install the latest prebuilt binary into `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh | sh
+```
+
+Or install directly with Cargo:
+
+```bash
+cargo install --locked --git https://github.com/mihaaaly/kuro.git
+```
+
+The installer supports Linux x86_64/aarch64 and macOS Intel/Apple Silicon. If no
+prebuilt binary is available for your platform, it falls back to building from source
+with `cargo`. Pass `--dir <DIR>` or `--version <TAG>` after `sh -s --`, for example:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh \
+  | sh -s -- --dir ~/.local/bin --version v0.1.0
+```
+
+### Build from source
+
+Requirements:
 
 - Stable Rust toolchain with Rust 2024 edition support
 - A C compiler and `make` for the bundled compression crates
 - Optional: `poppler-utils` (`pdftoppm`, `pdftotext`, `pdfinfo`) for PDF page rendering
 
-### From source
-
 ```bash
 git clone https://github.com/mihaaaly/kuro.git
 cd kuro
-cargo install --path . --locked
-```
-
-Or build and copy the release binary manually:
-
-```bash
 cargo build --release --locked
 install -Dm755 target/release/kuro ~/.local/bin/kuro
 ```
