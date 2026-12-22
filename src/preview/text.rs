@@ -201,6 +201,7 @@ mod tests {
             mode: meta.permissions().mode() & 0o7777,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         }
     }
 
@@ -339,6 +340,7 @@ mod tests {
             mode: 0o644,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         };
         assert!(matches!(
             TextPreviewer.preview(&entry),

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use ratatui::layout::Size;
 use ratatui::text::Line;
 
+use crate::fs::search::SearchMatch;
 use crate::preview::image::{
     MAX_VIEW_SCALE, MIN_VIEW_SCALE, ViewerImage, ViewerRenderParams, ZoomMode,
 };
@@ -18,6 +19,57 @@ pub enum View {
     Browse,
     ImageViewer(ImageViewerState),
     Pager(PagerState),
+    Search(SearchPanelState),
+    Help,
+}
+
+/// Streaming recursive-search results panel.
+pub struct SearchPanelState {
+    pub root: PathBuf,
+    pub query: String,
+    pub results: Vec<SearchMatch>,
+    pub selected: usize,
+    pub generation: u64,
+    pub done: bool,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+impl SearchPanelState {
+    pub fn new(root: PathBuf, query: String, generation: u64) -> Self {
+        Self {
+            root,
+            query,
+            results: Vec::new(),
+            selected: 0,
+            generation,
+            done: false,
+            truncated: false,
+            error: None,
+        }
+    }
+
+    pub fn selected_result(&self) -> Option<&SearchMatch> {
+        self.results.get(self.selected)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.results.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let len = self.results.len() as isize;
+        let next = (self.selected as isize + delta).rem_euclid(len);
+        self.selected = next as usize;
+    }
+
+    pub fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn select_last(&mut self) {
+        self.selected = self.results.len().saturating_sub(1);
+    }
 }
 
 /// State of the fullscreen image viewer.

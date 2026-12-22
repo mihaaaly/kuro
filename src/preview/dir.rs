@@ -40,6 +40,7 @@ mod tests {
             mode: meta.permissions().mode() & 0o7777,
             is_symlink: meta.file_type().is_symlink(),
             is_special: false,
+            mtime: 0,
         }
     }
 
@@ -94,6 +95,7 @@ mod tests {
             mode: 0o755,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         };
         assert!(matches!(
             DirPreviewer.preview(&entry),

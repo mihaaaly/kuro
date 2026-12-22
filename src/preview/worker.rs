@@ -375,6 +375,7 @@ mod tests {
             mode: 0o644,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         }
     }
 

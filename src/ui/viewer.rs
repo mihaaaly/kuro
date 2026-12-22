@@ -10,7 +10,8 @@ use ratatui_image::{Resize, ResizeEncodeRender, StatefulImage};
 
 use crate::app::AppState;
 use crate::preview::image::ZoomMode;
-use crate::viewer::{ImageViewerState, PagerState, View};
+use crate::ui::{help, list};
+use crate::viewer::{ImageViewerState, PagerState, SearchPanelState, View};
 
 /// Cell area available for a fullscreen view's content (everything except
 /// the one-line status bar).
@@ -30,6 +31,8 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
         View::Browse => {}
         View::ImageViewer(state) => render_image_viewer(frame, state, area),
         View::Pager(state) => render_pager(frame, state, area),
+        View::Search(state) => render_search_panel(frame, state, area),
+        View::Help => help::render(frame, area),
     }
 }
 
@@ -167,6 +170,94 @@ fn render_pager(frame: &mut Frame, state: &PagerState, area: Rect) {
         Style::default().fg(Color::DarkGray),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), status_area);
+}
+
+fn render_search_panel(frame: &mut Frame, state: &mut SearchPanelState, area: Rect) {
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let mut header_spans = vec![
+        Span::styled(" Search ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("f={} ", state.query),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::raw(format!("in {} ", state.root.display())),
+    ];
+    if let Some(error) = &state.error {
+        header_spans.push(Span::styled(
+            format!("{error} "),
+            Style::default().fg(Color::Red),
+        ));
+    } else if state.done {
+        header_spans.push(Span::raw(format!(
+            "{} result(s){} ",
+            state.results.len(),
+            if state.truncated { " (truncated)" } else { "" }
+        )));
+    } else {
+        header_spans.push(Span::styled(
+            format!("searching… {} found ", state.results.len()),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), header);
+
+    let height = usize::from(body.height);
+    let offset = list::visible_offset(state.results.len(), Some(state.selected), height);
+    let end = (offset + height).min(state.results.len());
+    let lines: Vec<Line<'static>> = state.results[offset..end]
+        .iter()
+        .enumerate()
+        .map(|(row, item)| {
+            let index = offset + row;
+            let marker = if index == state.selected { "> " } else { "  " };
+            let relative = item
+                .path
+                .strip_prefix(&state.root)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| item.path.display().to_string());
+            let style = if index == state.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else if item.is_dir {
+                Style::default().fg(Color::Blue)
+            } else {
+                Style::default()
+            };
+            Line::styled(format!("{marker}{relative}"), style)
+        })
+        .collect();
+    if lines.is_empty() && state.done && state.error.is_none() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "(no matches)",
+                Style::default().fg(Color::DarkGray),
+            )),
+            body,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                " {}/{} · j/k move · Enter jump · Esc cancel",
+                if state.results.is_empty() {
+                    0
+                } else {
+                    state.selected + 1
+                },
+                state.results.len()
+            ),
+            Style::default().fg(Color::DarkGray),
+        ))),
+        status,
+    );
 }
 
 fn render_message(frame: &mut Frame, area: Rect, message: &str, color: Color) {

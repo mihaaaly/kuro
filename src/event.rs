@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
 
 /// Maximum number of pending terminal input events buffered for the UI loop.
 pub const INPUT_CHANNEL_CAPACITY: usize = 64;
@@ -16,6 +16,7 @@ pub const INPUT_CHANNEL_CAPACITY: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
     Input(KeyEvent),
+    Mouse(MouseEvent),
     Resize(u16, u16),
 }
 
@@ -25,6 +26,7 @@ impl AppEvent {
     pub fn from_terminal_event(event: Event) -> Option<Self> {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => Some(Self::Input(key)),
+            Event::Mouse(mouse) => Some(Self::Mouse(mouse)),
             Event::Resize(width, height) => Some(Self::Resize(width, height)),
             _ => None,
         }

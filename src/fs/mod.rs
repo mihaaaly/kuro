@@ -1,14 +1,20 @@
-//! Directory reading, sorting, and file entry model.
+//! Directory reading, sorting, filtering, and file entry model.
 
 pub mod dir;
+pub mod op_worker;
 pub mod ops;
+pub mod rename;
+pub mod search;
+pub mod trash;
 pub mod watcher;
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// Maximum number of symlink hops followed while collecting entry metadata.
 /// Keeps metadata traversal bounded on hostile or cyclic symlink trees.
@@ -21,6 +27,8 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
+    /// Modification time in seconds since the Unix epoch (0 when unknown).
+    pub mtime: i64,
     /// Unix permission bits (mode & 0o7777).
     pub mode: u32,
     /// True when the directory entry itself is a symbolic link.
@@ -154,6 +162,7 @@ pub fn read_dir_detailed(path: &Path, show_hidden: bool) -> io::Result<DirListin
                     path: entry_path,
                     is_dir: false,
                     size: 0,
+                    mtime: 0,
                     mode: 0,
                     is_symlink: false,
                     is_special: false,
@@ -162,7 +171,7 @@ pub fn read_dir_detailed(path: &Path, show_hidden: bool) -> io::Result<DirListin
             }
         };
         let is_symlink = lmeta.file_type().is_symlink();
-        let (is_dir, size, mode, is_special) = match resolve_metadata(&entry_path, &lmeta) {
+        let (is_dir, size, mode, is_special, mtime) = match resolve_metadata(&entry_path, &lmeta) {
             Ok(meta) => {
                 let is_dir = meta.is_dir();
                 let file_type = meta.file_type();
@@ -172,17 +181,25 @@ pub fn read_dir_detailed(path: &Path, show_hidden: bool) -> io::Result<DirListin
                     if is_dir { 0 } else { meta.len() },
                     meta.permissions().mode() & 0o7777,
                     is_special,
+                    mtime_secs(&meta),
                 )
             }
             // Broken symlinks and symlink cycles fall back to the link's own
             // metadata and are never treated as special content sources.
-            Err(_) => (false, 0, lmeta.permissions().mode() & 0o7777, false),
+            Err(_) => (
+                false,
+                0,
+                lmeta.permissions().mode() & 0o7777,
+                false,
+                mtime_secs(&lmeta),
+            ),
         };
         listing.entries.push(FileEntry {
             name,
             path: entry_path,
             is_dir,
             size,
+            mtime,
             mode,
             is_symlink,
             is_special,
@@ -224,15 +241,150 @@ fn resolve_metadata(path: &Path, lmeta: &fs::Metadata) -> io::Result<fs::Metadat
     )))
 }
 
+fn mtime_secs(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Field used to order directory listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Size,
+    Mtime,
+    Extension,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Mtime => "mtime",
+            Self::Extension => "ext",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Size,
+            Self::Size => Self::Mtime,
+            Self::Mtime => Self::Extension,
+            Self::Extension => Self::Name,
+        }
+    }
+}
+
+/// Session sort configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortConfig {
+    pub key: SortKey,
+    pub reverse: bool,
+    pub dirs_first: bool,
+}
+
+impl Default for SortConfig {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Name,
+            reverse: false,
+            dirs_first: true,
+        }
+    }
+}
+
+impl SortConfig {
+    pub fn cycle_key(&mut self) {
+        self.key = self.key.next();
+    }
+
+    pub fn toggle_reverse(&mut self) {
+        self.reverse = !self.reverse;
+    }
+
+    pub fn toggle_dirs_first(&mut self) {
+        self.dirs_first = !self.dirs_first;
+    }
+
+    pub fn label(self) -> String {
+        format!(
+            "{} {}{}",
+            self.key.label(),
+            if self.reverse { "desc" } else { "asc" },
+            if self.dirs_first {
+                " dirs-first"
+            } else {
+                " mixed"
+            }
+        )
+    }
+
+    /// Sorts entries according to this configuration. Directory grouping is
+    /// applied independently of `reverse`, so reversing never mixes
+    /// directories into the files group when `dirs_first` is enabled.
+    pub fn apply(self, entries: &mut [FileEntry]) {
+        entries.sort_by(|a, b| {
+            let group = if self.dirs_first {
+                b.is_dir.cmp(&a.is_dir)
+            } else {
+                Ordering::Equal
+            };
+            let ordering = compare_key(a, b, self.key);
+            let ordering = if self.reverse {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            group
+                .then(ordering)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+}
+
+fn compare_key(a: &FileEntry, b: &FileEntry, key: SortKey) -> Ordering {
+    match key {
+        SortKey::Name => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+        SortKey::Size => a.size.cmp(&b.size),
+        SortKey::Mtime => a.mtime.cmp(&b.mtime),
+        SortKey::Extension => {
+            let ext_a = extension_of(&a.name);
+            let ext_b = extension_of(&b.name);
+            ext_a
+                .cmp(&ext_b)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        }
+    }
+}
+
+fn extension_of(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_lowercase(),
+        _ => String::new(),
+    }
+}
+
 /// Sorts entries in place: directories first, then case-insensitive
 /// alphabetical by name, with a case-sensitive tie-breaker.
 pub fn sort_entries(entries: &mut [FileEntry]) {
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    SortConfig::default().apply(entries);
+}
+
+/// Case-insensitive substring filter used by incremental directory filtering.
+pub fn matches_filter(name: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(&query.to_lowercase())
 }
 
 #[cfg(test)]
@@ -248,6 +400,7 @@ mod tests {
             path: PathBuf::from(name),
             is_dir,
             size: 0,
+            mtime: 0,
             mode: 0o644,
             is_symlink: false,
             is_special: false,
@@ -391,5 +544,97 @@ mod tests {
         let listing = read_dir_detailed(tmp.path(), false).unwrap();
         assert_eq!(listing.entries.len(), total + 1);
         assert!(listing.entries.iter().all(|entry| !entry.is_dir));
+    }
+
+    fn entry_with(name: &str, is_dir: bool, size: u64, mtime: i64) -> FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            path: PathBuf::from(name),
+            is_dir,
+            size,
+            mtime,
+            mode: 0o644,
+            is_symlink: false,
+            is_special: false,
+        }
+    }
+
+    fn names(entries: &[FileEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_config_supports_all_keys_and_reverse() {
+        let mut entries = vec![
+            entry_with("beta.txt", false, 10, 300),
+            entry_with("alpha.rs", false, 30, 100),
+            entry_with("gamma.zip", false, 20, 200),
+            entry_with("folder", true, 0, 50),
+        ];
+
+        let mut sort = SortConfig::default();
+        sort.apply(&mut entries);
+        assert_eq!(
+            names(&entries),
+            vec!["folder", "alpha.rs", "beta.txt", "gamma.zip"]
+        );
+        // Directories stay grouped even when reverse is on.
+        sort.reverse = true;
+        sort.apply(&mut entries);
+        assert_eq!(
+            names(&entries),
+            vec!["folder", "gamma.zip", "beta.txt", "alpha.rs"]
+        );
+        // Disabling dirs-first mixes directories with files.
+        sort.dirs_first = false;
+        sort.apply(&mut entries);
+        assert_eq!(
+            names(&entries),
+            vec!["gamma.zip", "folder", "beta.txt", "alpha.rs"]
+        );
+
+        let mut size_entries = entries.clone();
+        SortConfig {
+            key: SortKey::Size,
+            reverse: false,
+            dirs_first: true,
+        }
+        .apply(&mut size_entries);
+        assert_eq!(
+            names(&size_entries),
+            vec!["folder", "beta.txt", "gamma.zip", "alpha.rs"]
+        );
+
+        let mut mtime_entries = entries.clone();
+        SortConfig {
+            key: SortKey::Mtime,
+            reverse: false,
+            dirs_first: true,
+        }
+        .apply(&mut mtime_entries);
+        assert_eq!(
+            names(&mtime_entries),
+            vec!["folder", "alpha.rs", "gamma.zip", "beta.txt"]
+        );
+
+        let mut ext_entries = entries.clone();
+        SortConfig {
+            key: SortKey::Extension,
+            reverse: false,
+            dirs_first: true,
+        }
+        .apply(&mut ext_entries);
+        assert_eq!(
+            names(&ext_entries),
+            vec!["folder", "alpha.rs", "beta.txt", "gamma.zip"]
+        );
+    }
+
+    #[test]
+    fn filter_matches_case_insensitively() {
+        assert!(matches_filter("Report.PDF", "report"));
+        assert!(matches_filter("Report.PDF", "pdf"));
+        assert!(matches_filter("Report.PDF", ""));
+        assert!(!matches_filter("Report.PDF", "txt"));
     }
 }

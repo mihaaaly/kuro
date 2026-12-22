@@ -21,21 +21,31 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let title = if app.preview_scroll > 0 {
-        format!("Preview (line {})", app.preview_scroll + 1)
-    } else {
+    let all_lines = build_lines(&app.preview);
+    let total = all_lines.len();
+    let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
+    let max_scroll = total.saturating_sub(inner_height);
+    let scroll = usize::from(app.preview_scroll).min(max_scroll);
+    let end = (scroll + inner_height).min(total);
+    let mut title = if total == 0 {
         "Preview".to_string()
+    } else {
+        format!("Preview {}-{}/{total}", scroll + 1, end)
     };
+    if scroll > 0 {
+        title.push_str(" ↑");
+    }
+    if end < total {
+        title.push_str(" ↓");
+    }
     let block = Block::bordered().title(title);
 
-    let all_lines = build_lines(&app.preview);
-    let scroll = usize::from(app.preview_scroll).min(all_lines.len());
     let visible: Vec<Line<'static>> = all_lines.into_iter().skip(scroll).collect();
     frame.render_widget(Paragraph::new(Text::from(visible)).block(block), area);
 }
 
 fn render_image(frame: &mut Frame, area: Rect, image: &ImagePreview) {
-    let block = Block::bordered().title("Preview");
+    let block = Block::bordered().title("Preview [image]");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

@@ -8,7 +8,7 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–6):**
+**Completed (Milestones 1–8):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
@@ -23,6 +23,23 @@ inside the TUI's terminal.
   invalidating previews, safe special-file/broken-symlink handling with capped symlink
   traversal, panic/signal terminal restore, shared suspend/resume helpers, and clean
   worker/input-thread shutdown.
+- Navigation and search: independent tabs with per-tab cwd/history, back/forward
+  history (`[`/`]`, `Alt+Left`/`Alt+Right`), `:cd`/`:path`/`~` jumps and breadcrumb
+  titles, incremental directory filter with match highlighting, generation-cancelled
+  streaming recursive search worker with results panel and jump-to-result, sort controls
+  (name/size/mtime/extension, reverse, dirs-first), marks/range selection with batch
+  operations, scroll indicators/truncation/responsive narrow layouts, `?` help overlay,
+  and opt-in mouse support (`M` / `KURO_MOUSE=1`).
+- Complete file operations: worker-threaded copy/move/delete/duplicate with byte and
+  entry progress in the status bar, cancellation (`Esc`), bounded progress events, and
+  free-space preflight checks; conflict modal with skip/overwrite/rename and
+  apply-to-all; atomic file overwrite via temp+rename with partial-copy cleanup;
+  freedesktop trash support with `.trashinfo` metadata and macOS `~/.Trash` root;
+  default trash delete (`D`) and explicit permanent delete (`Shift+D`); undo/redo
+  journal covering create, rename, move, copy, trash, duplicate, chmod, symlink, and
+  two-phase batch rename with rollback; permissions modal (`P`), symlink modal (`L`),
+  touch (`T`), batch rename live preview with templates/regex validation (`B`), and
+  OSC 52 terminal clipboard path/filename copy (`Y`/`Alt+Y`).
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.

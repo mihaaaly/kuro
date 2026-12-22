@@ -1,5 +1,7 @@
-//! Lightweight input, confirmation, and metadata modal overlays.
+//! Input, confirmation, conflict, permissions, symlink, batch-rename, and
+//! metadata modal overlays.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use ratatui::Frame;
@@ -18,6 +20,17 @@ pub enum InputPurpose {
     NewEntry,
     /// Rename an existing entry within its parent directory.
     Rename { target: PathBuf, old_name: String },
+    /// Command-line style jump such as `cd <path>` / `path <path>`.
+    Command,
+    /// Recursive filename search query.
+    SearchQuery,
+}
+
+/// Which field of the two-field symlink modal is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymlinkFocus {
+    Target,
+    Name,
 }
 
 /// Active modal overlay.
@@ -28,9 +41,10 @@ pub enum ModalState {
         value: String,
     },
     ConfirmDelete {
-        path: PathBuf,
-        name: String,
-        is_dir: bool,
+        paths: Vec<PathBuf>,
+        label: String,
+        has_dir: bool,
+        permanent: bool,
     },
     ConfirmRun {
         path: PathBuf,
@@ -39,6 +53,29 @@ pub enum ModalState {
     Metadata {
         info: MetadataInfo,
         note: String,
+    },
+    Conflict {
+        source: PathBuf,
+        dest: PathBuf,
+    },
+    Permissions {
+        path: PathBuf,
+        name: String,
+        value: String,
+        error: Option<String>,
+    },
+    Symlink {
+        target: String,
+        name: String,
+        focus: SymlinkFocus,
+    },
+    BatchRename {
+        expression: String,
+        preview: Vec<String>,
+        error: Option<String>,
+        renames: Vec<(PathBuf, PathBuf)>,
+        sources: Vec<(PathBuf, String)>,
+        existing: HashSet<String>,
     },
 }
 
@@ -79,29 +116,89 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     ),
                 ],
             ),
+            InputPurpose::Command => (
+                "Command",
+                vec![
+                    Line::raw("cd <path> · path <path>"),
+                    Line::styled(
+                        format!(":{value}\u{2588}"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::styled(
+                        "Enter confirm · Esc cancel · Ctrl+U clear",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ],
+            ),
+            InputPurpose::SearchQuery => (
+                "Recursive search",
+                vec![
+                    Line::raw("Filename contains:"),
+                    Line::styled(
+                        format!("{value}\u{2588}"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::styled(
+                        "Enter search · Esc cancel",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ],
+            ),
         },
-        ModalState::ConfirmDelete { name, is_dir, .. } => {
-            let kind = if *is_dir { "directory" } else { "file" };
+        ModalState::ConfirmDelete {
+            paths,
+            label,
+            has_dir,
+            permanent,
+        } => {
+            let kind = if *has_dir { "directory" } else { "file" };
+            let target = if paths.len() == 1 {
+                format!("{kind} '{label}'")
+            } else {
+                format!("{} items", paths.len())
+            };
+            let action = if *permanent {
+                format!("Permanently delete {target}?")
+            } else {
+                format!("Move {target} to trash?")
+            };
             let mut lines = vec![
                 Line::styled(
-                    format!("Delete {kind} '{name}'?"),
-                    Style::default().add_modifier(Modifier::BOLD),
+                    action,
+                    Style::default()
+                        .fg(if *permanent { Color::Red } else { Color::Reset })
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Line::styled(
                     "y confirm · n / Esc cancel",
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
-            if *is_dir {
+            if *has_dir {
                 lines.insert(
                     1,
                     Line::styled(
-                        "All contents will be removed recursively.",
+                        if *permanent {
+                            "All contents will be removed permanently."
+                        } else {
+                            "All contents move to trash recursively."
+                        },
                         Style::default().fg(Color::Yellow),
                     ),
                 );
             }
-            ("Confirm delete", lines)
+            (
+                if *permanent {
+                    "Confirm permanent delete"
+                } else {
+                    "Confirm trash"
+                },
+                lines,
+            )
         }
         ModalState::ConfirmRun { name, .. } => (
             "Run executable",
@@ -150,11 +247,118 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                 ],
             )
         }
+        ModalState::Conflict { source, dest } => (
+            "Destination already exists",
+            vec![
+                Line::raw(format!("Source: {}", source.display())),
+                Line::styled(
+                    format!("Destination: {}", dest.display()),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(""),
+                Line::raw("s skip · o overwrite · r rename"),
+                Line::raw("S skip all · O overwrite all · R rename all"),
+                Line::styled("Esc cancel operation", Style::default().fg(Color::DarkGray)),
+            ],
+        ),
+        ModalState::Permissions {
+            name, value, error, ..
+        } => {
+            let parsed = u32::from_str_radix(value.trim(), 8).ok();
+            let mut lines = vec![
+                Line::styled(
+                    format!("Permissions for '{name}'"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(format!("Mode (octal): {value}\u{2588}")),
+            ];
+            if let Some(mode) = parsed {
+                lines.push(Line::styled(
+                    format!("Preview: {} ({:04o})", fs::format_permissions(mode), mode),
+                    Style::default().fg(Color::Cyan),
+                ));
+            }
+            if let Some(error) = error {
+                lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+            }
+            lines.push(Line::styled(
+                "Enter apply · Esc cancel",
+                Style::default().fg(Color::DarkGray),
+            ));
+            ("Change permissions", lines)
+        }
+        ModalState::Symlink {
+            target,
+            name,
+            focus,
+        } => {
+            let field_style = |active: bool, value: &str| {
+                if active {
+                    Line::styled(
+                        format!("{value}\u{2588}"),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Line::raw(value.to_string())
+                }
+            };
+            (
+                "Create symlink",
+                vec![
+                    Line::raw("Target (path the link points to):"),
+                    field_style(*focus == SymlinkFocus::Target, target),
+                    Line::raw("Link name (created in current directory):"),
+                    field_style(*focus == SymlinkFocus::Name, name),
+                    Line::styled(
+                        "Tab switch field · Enter create · Esc cancel",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ],
+            )
+        }
+        ModalState::BatchRename {
+            expression,
+            preview,
+            error,
+            ..
+        } => {
+            let mut lines = vec![
+                Line::raw("Template ({name} {stem} {ext} {n}) or s/pattern/replacement/:"),
+                Line::styled(
+                    format!("{expression}\u{2588}"),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(""),
+            ];
+            if let Some(error) = error {
+                lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+            } else if preview.is_empty() {
+                lines.push(Line::styled(
+                    "(no changes yet)",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            } else {
+                for line in preview {
+                    lines.push(Line::raw(line.clone()));
+                }
+            }
+            lines.push(Line::styled(
+                "Enter apply · Esc cancel · Ctrl+U clear",
+                Style::default().fg(Color::DarkGray),
+            ));
+            ("Batch rename (marked entries)", lines)
+        }
     };
 
     let height = lines.len().saturating_add(2).min(usize::from(area.height));
     let height = u16::try_from(height).unwrap_or(area.height);
-    let width = area.width.saturating_sub(4).clamp(1, 64);
+    let width = area.width.saturating_sub(4).clamp(1, 78);
     let rect = centered_rect(area, width, height.min(area.height));
     frame.render_widget(Clear, rect);
 

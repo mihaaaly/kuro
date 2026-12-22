@@ -1,9 +1,14 @@
-//! 3-column layout, list panes, preview placeholder, and status bar.
+//! Responsive 3-column layout, tab bar, list panes, preview placeholder, and
+//! status bar.
 
+pub mod help;
 pub mod list;
 pub mod modal;
 pub mod preview;
 pub mod viewer;
+
+use std::collections::HashSet;
+use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -14,31 +19,125 @@ use ratatui::widgets::Paragraph;
 use crate::app::AppState;
 use crate::fs;
 
-/// Splits a terminal area into the three columns plus the status bar.
-fn split_areas(area: Rect) -> (Rect, Rect, Rect, Rect) {
-    let [main_area, status_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let [parent_area, current_area, preview_area] = Layout::horizontal([
-        Constraint::Percentage(25),
-        Constraint::Percentage(35),
-        Constraint::Percentage(40),
-    ])
-    .areas(main_area);
-    (parent_area, current_area, preview_area, status_area)
+/// Result of splitting the terminal for the browse view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowseLayout {
+    pub parent: Option<Rect>,
+    pub current: Rect,
+    pub preview: Option<Rect>,
+    pub tab_bar: Option<Rect>,
+    pub status: Rect,
+}
+
+/// Splits the terminal into tab bar (only when multiple tabs are open),
+/// responsive columns, and the one-line status bar. Narrow terminals drop
+/// the parent column first and the preview column below 50 columns.
+pub fn browse_layout(area: Rect, tab_count: usize) -> BrowseLayout {
+    let mut top = area.y;
+    let mut height = area.height;
+    let mut tab_bar = None;
+    if tab_count > 1 && height > 0 {
+        tab_bar = Some(Rect::new(area.x, top, area.width, 1));
+        top = top.saturating_add(1);
+        height = height.saturating_sub(1);
+    }
+    let status_height = height.min(1);
+    let main_height = height.saturating_sub(status_height);
+    let main_area = Rect::new(area.x, top, area.width, main_height);
+    let status = Rect::new(
+        area.x,
+        top.saturating_add(main_height),
+        area.width,
+        status_height,
+    );
+
+    let (parent, current, preview) = if main_area.width >= 90 {
+        let [parent, current, preview] = Layout::horizontal([
+            Constraint::Percentage(25),
+            Constraint::Percentage(35),
+            Constraint::Percentage(40),
+        ])
+        .areas(main_area);
+        (Some(parent), current, Some(preview))
+    } else if main_area.width >= 50 {
+        let [current, preview] =
+            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .areas(main_area);
+        (None, current, Some(preview))
+    } else {
+        (None, main_area, None)
+    };
+
+    BrowseLayout {
+        parent,
+        current,
+        preview,
+        tab_bar,
+        status,
+    }
 }
 
 /// Area inside the preview pane's borders, used to size image previews.
+#[allow(dead_code)]
 pub fn preview_inner_area(terminal_area: Rect) -> Rect {
-    let (_, _, preview_area, _) = split_areas(terminal_area);
-    let x = preview_area.x.saturating_add(1);
-    let y = preview_area.y.saturating_add(1);
-    let width = preview_area.width.saturating_sub(2);
-    let height = preview_area.height.saturating_sub(2);
-    Rect::new(x, y, width, height)
+    let layout = browse_layout(terminal_area, 1);
+    preview_inner(layout)
 }
 
-/// Renders the full application frame: either the 3-column browse view or
-/// the top fullscreen view, with any modal overlay on top.
+/// Inner area of the preview pane for the current tab count.
+pub fn preview_inner_for(terminal_area: Rect, tab_count: usize) -> Rect {
+    let layout = browse_layout(terminal_area, tab_count);
+    preview_inner(layout)
+}
+
+fn preview_inner(layout: BrowseLayout) -> Rect {
+    let Some(preview_area) = layout.preview else {
+        return Rect::new(0, 0, 0, 0);
+    };
+    Rect::new(
+        preview_area.x.saturating_add(1),
+        preview_area.y.saturating_add(1),
+        preview_area.width.saturating_sub(2),
+        preview_area.height.saturating_sub(2),
+    )
+}
+
+/// Inner area of the current-directory list, used for mouse hit-testing.
+pub fn current_list_inner(terminal_area: Rect, tab_count: usize) -> Rect {
+    let area = browse_layout(terminal_area, tab_count).current;
+    Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    )
+}
+
+/// Short breadcrumb-style rendering of a path.
+pub fn breadcrumb(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        match component {
+            std::path::Component::RootDir => parts.push("/".to_string()),
+            _ => parts.push(text.into_owned()),
+        }
+    }
+    if parts.is_empty() {
+        return path.display().to_string();
+    }
+    if parts[0] == "/" {
+        if parts.len() == 1 {
+            return "/".to_string();
+        }
+        format!("/{}", parts[1..].join(" › "))
+    } else {
+        parts.join(" › ")
+    }
+}
+
+/// Renders the full application frame: either the browse view or the top
+/// fullscreen view, with any modal overlay on top.
 pub fn render(frame: &mut Frame, app: &mut AppState) {
     if app.is_browsing() {
         render_browse(frame, app);
@@ -51,29 +150,76 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
 }
 
 fn render_browse(frame: &mut Frame, app: &AppState) {
-    let (parent_area, current_area, preview_area, status_area) = split_areas(frame.area());
+    let layout = browse_layout(frame.area(), app.tabs.len());
+    if let Some(tab_bar) = layout.tab_bar {
+        render_tab_bar(frame, tab_bar, app);
+    }
 
-    list::render(
-        frame,
-        parent_area,
-        "Parent",
-        &app.parent_entries,
-        app.parent_selected(),
-    );
+    let empty_marks = HashSet::new();
+    if let Some(parent_area) = layout.parent {
+        list::render(
+            frame,
+            parent_area,
+            "Parent",
+            &app.parent_entries,
+            list::ListDecor {
+                selected: app.parent_selected(),
+                marks: &empty_marks,
+                filter: None,
+                empty_text: "(empty)",
+            },
+        );
+    }
     let current_selected = if app.entries.is_empty() {
         None
     } else {
         Some(app.selected)
     };
+    let current_title = format!("Current: {}", breadcrumb(&app.cwd));
+    let empty_text = if app.filter.is_some() {
+        "(no matches)"
+    } else {
+        "(empty)"
+    };
     list::render(
         frame,
-        current_area,
-        "Current",
+        layout.current,
+        &current_title,
         &app.entries,
-        current_selected,
+        list::ListDecor {
+            selected: current_selected,
+            marks: &app.marks,
+            filter: app.filter.as_deref(),
+            empty_text,
+        },
     );
-    preview::render(frame, preview_area, app);
-    render_status_bar(frame, status_area, app);
+    if let Some(preview_area) = layout.preview {
+        preview::render(frame, preview_area, app);
+    }
+    render_status_bar(frame, layout.status, app);
+}
+
+fn render_tab_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+    let mut spans = Vec::new();
+    for (index, tab) in app.tabs.iter().enumerate() {
+        let label = tab
+            .cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| tab.cwd.display().to_string());
+        let text = format!(" {}:{label} ", index + 1);
+        let style = if index == app.active_tab {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(text, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -82,6 +228,51 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::styled(
             format!(" {error} "),
             Style::default().fg(Color::White).bg(Color::Red),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if let Some(operation) = &app.active_operation {
+        let text = if operation.cancel_requested {
+            format!(" {} cancelling… ", operation.label)
+        } else if operation.progress.bytes_total > 0 {
+            format!(
+                " {} {}% {}/{} · Esc cancel ",
+                operation.label,
+                operation.progress.percent(),
+                fs::format_size(operation.progress.bytes_done),
+                fs::format_size(operation.progress.bytes_total)
+            )
+        } else {
+            format!(
+                " {} {}/{} · Esc cancel ",
+                operation.label, operation.progress.entries_done, operation.progress.entries_total
+            )
+        };
+        spans.push(Span::styled(
+            text,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if let Some(message) = &app.status_message {
+        spans.push(Span::styled(
+            format!(" {message} "),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if let Some(input) = &app.filter_input {
+        spans.push(Span::styled(
+            format!(" /{input}█ "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
     }
@@ -101,16 +292,36 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
+    if let Some(query) = &app.filter {
+        spans.push(Span::raw(format!(" │ /{query}")));
+    }
+    if !app.marks.is_empty() {
+        spans.push(Span::styled(
+            format!(" │ {} marked", app.marks.len()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(clipboard) = &app.clipboard {
-        let name = clipboard
-            .path()
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| clipboard.path().display().to_string());
-        spans.push(Span::raw(format!(" │ [{}: {name}]", clipboard.label())));
+        let label = if clipboard.paths().len() > 1 {
+            format!("{} items", clipboard.paths().len())
+        } else {
+            clipboard
+                .paths()
+                .first()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "?".to_string())
+        };
+        spans.push(Span::raw(format!(" │ [{}: {label}]", clipboard.label())));
     }
     if app.show_hidden {
         spans.push(Span::raw(" │ [hidden]"));
+    }
+    spans.push(Span::raw(format!(" │ sort:{}", app.sort.label())));
+    if app.mouse_enabled {
+        spans.push(Span::raw(" │ [mouse]"));
     }
     if !app.entries.is_empty() {
         spans.push(Span::raw(format!(
@@ -119,6 +330,54 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             app.entries.len()
         )));
     }
+    if app.tabs.len() > 1 {
+        spans.push(Span::raw(format!(
+            " │ tab {}/{}",
+            app.active_tab + 1,
+            app.tabs.len()
+        )));
+    }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_layout_drops_parent_then_preview() {
+        let wide = browse_layout(Rect::new(0, 0, 120, 30), 1);
+        assert!(wide.parent.is_some());
+        assert!(wide.preview.is_some());
+
+        let medium = browse_layout(Rect::new(0, 0, 70, 24), 1);
+        assert!(medium.parent.is_none());
+        assert!(medium.preview.is_some());
+
+        let narrow = browse_layout(Rect::new(0, 0, 40, 24), 1);
+        assert!(narrow.parent.is_none());
+        assert!(narrow.preview.is_none());
+        assert_eq!(narrow.current.width, 40);
+    }
+
+    #[test]
+    fn tab_bar_only_takes_space_with_multiple_tabs() {
+        let single = browse_layout(Rect::new(0, 0, 100, 20), 1);
+        assert!(single.tab_bar.is_none());
+        assert_eq!(single.current.height, 19);
+
+        let multi = browse_layout(Rect::new(0, 0, 100, 20), 2);
+        assert!(multi.tab_bar.is_some());
+        assert_eq!(multi.current.height, 18);
+    }
+
+    #[test]
+    fn breadcrumb_formats_root_and_nested_paths() {
+        assert_eq!(breadcrumb(Path::new("/")), "/");
+        assert_eq!(
+            breadcrumb(Path::new("/home/user/kuro")),
+            "/home › user › kuro"
+        );
+    }
 }

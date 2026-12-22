@@ -381,6 +381,7 @@ mod tests {
             mode: 0o644,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         }
     }
 
@@ -415,6 +416,7 @@ mod tests {
                 mode: 0o644,
                 is_symlink: false,
                 is_special: false,
+                mtime: 0,
             };
             assert!(matches!(
                 previewer.preview(&file_entry),
@@ -439,6 +441,7 @@ mod tests {
             mode: 0o644,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         };
         let content = previewer.preview_with_context(
             &file_entry,

@@ -73,7 +73,9 @@ happens inside the terminal:
   coalescing; UI receives snapshots.
 - **Preview worker pool:** bounded requests/results; generation ID marks stale work;
   LRU caches with explicit caps (text/dir 32, images 8, plus per-viewer caps).
-- **Operation worker:** copy/move/delete/extract with progress events and cancellation.
+- **Operation worker:** copy/move/delete/trash/duplicate/chmod/symlink/touch/batch rename
+  with bounded progress events, conflict prompts, cancellation, free-space preflight,
+  and a reversible undo/redo journal.
 - **Input thread:** crossterm events with pause/resume gating for `$EDITOR` and
   configured terminal commands.
 - **Watcher worker:** debounced `notify` events trigger refresh/invalidation.
@@ -110,9 +112,10 @@ src/
 ├── fs/
 │   ├── mod.rs              # FileEntry model, sorting, filtering, path utils
 │   ├── dir.rs              # Async directory reader worker
-│   ├── ops.rs              # create/rename/copy/move/delete/chmod/symlink/batch
+│   ├── ops.rs              # create/rename/copy/move/delete/chmod/symlink/touch
+│   ├── op_worker.rs        # progress/conflict/cancel events + undo/redo journal
+│   ├── rename.rs           # batch-rename templates/regex planning & validation
 │   ├── trash.rs            # Freedesktop-style trash handling
-│   ├── undo.rs             # Operation journal and undo/redo
 │   ├── watcher.rs          # Debounced filesystem watcher
 │   └── search.rs           # Incremental filter + recursive search worker
 ├── preview/

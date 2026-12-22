@@ -382,6 +382,7 @@ mod tests {
             mode,
             is_symlink: false,
             is_special: false,
+            mtime: 0,
         }
     }
 

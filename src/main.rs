@@ -23,6 +23,8 @@ use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use crate::app::{Action, AppState};
 use crate::event::AppEvent;
 use crate::fs::dir::DirResult;
+use crate::fs::op_worker::OpEvent;
+use crate::fs::search::SearchUpdate;
 use crate::fs::watcher::{FsChange, FsWatcher};
 use crate::preview::PreviewRegistry;
 use crate::preview::worker::{PreviewWorker, WorkerResult};
@@ -93,12 +95,16 @@ enum Flow {
     Quit,
     OpenEditor(PathBuf),
     RunExecutable(PathBuf),
+    SetMouseCapture(bool),
+    CopyToClipboard(String),
 }
 
 struct LoopChannels<'a> {
     input: &'a Receiver<AppEvent>,
     preview: &'a Receiver<WorkerResult>,
     directory: &'a Receiver<DirResult>,
+    search: &'a Receiver<SearchUpdate>,
+    operation: &'a Receiver<OpEvent>,
     fs: &'a Receiver<FsChange>,
     signals: &'a SignalHandle,
 }
@@ -117,6 +123,17 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
     let dir_rx = app
         .directory_results()
         .expect("directory worker should be available");
+    let search_rx = app
+        .search_results()
+        .expect("search worker should be available");
+    let op_rx = app
+        .operation_results()
+        .expect("operation worker should be available");
+    if app.mouse_enabled
+        && let Err(err) = terminal::set_mouse_capture(true)
+    {
+        app.status_error = Some(format!("mouse capture: {err}"));
+    }
     let watcher = FsWatcher::spawn();
     let fs_rx = watcher.updates().clone();
     app.attach_fs_watcher(watcher);
@@ -131,7 +148,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
     };
 
     let result = main_loop(
-        terminal, app, &input, &input_rx, &result_rx, &dir_rx, &fs_rx, &signals,
+        terminal, app, &input, &input_rx, &result_rx, &dir_rx, &search_rx, &op_rx, &fs_rx, &signals,
     );
 
     input.shutdown();
@@ -149,6 +166,8 @@ fn main_loop(
     input_rx: &Receiver<AppEvent>,
     preview_rx: &Receiver<WorkerResult>,
     dir_rx: &Receiver<DirResult>,
+    search_rx: &Receiver<SearchUpdate>,
+    op_rx: &Receiver<OpEvent>,
     fs_rx: &Receiver<FsChange>,
     signals: &SignalHandle,
 ) -> io::Result<()> {
@@ -156,6 +175,8 @@ fn main_loop(
         input: input_rx,
         preview: preview_rx,
         directory: dir_rx,
+        search: search_rx,
+        operation: op_rx,
         fs: fs_rx,
         signals,
     };
@@ -183,6 +204,26 @@ fn main_loop(
                     app.status_error = Some(format!("{}: {err}", display_path.display()));
                 }
             }
+            Flow::SetMouseCapture(enabled) => {
+                if let Err(err) = terminal::set_mouse_capture(enabled) {
+                    app.status_error = Some(format!("mouse capture: {err}"));
+                }
+            }
+            Flow::CopyToClipboard(text) => match terminal::copy_to_clipboard(&text) {
+                Ok(()) => {
+                    app.status_message = Some(format!(
+                        "Copied {} path(s) to terminal clipboard (OSC 52)",
+                        text.lines().count().max(1)
+                    ));
+                    app.status_error = None;
+                }
+                Err(err) => {
+                    app.status_error = Some(format!(
+                        "OSC 52 clipboard unavailable ({err}); path: {text}"
+                    ));
+                    app.status_message = None;
+                }
+            },
         }
     }
 }
@@ -199,6 +240,9 @@ fn suspend_and_run(
     terminal::suspend_tui(input)?;
     let action_result = action();
     terminal::resume_tui(terminal, input, input_rx)?;
+    if app.mouse_enabled {
+        let _ = terminal::set_mouse_capture(true);
+    }
 
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
@@ -241,12 +285,10 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
         crossbeam_channel::select! {
             recv(channels.input) -> message => match message {
                 Ok(AppEvent::Input(key)) => {
-                    return match app.handle_key(key) {
-                        Action::Continue => Flow::Continue,
-                        Action::Quit => Flow::Quit,
-                        Action::OpenEditor(path) => Flow::OpenEditor(path),
-                        Action::RunExecutable(path) => Flow::RunExecutable(path),
-                    };
+                    return action_to_flow(app.handle_key(key));
+                }
+                Ok(AppEvent::Mouse(mouse)) => {
+                    return action_to_flow(app.handle_mouse(mouse));
                 }
                 Ok(AppEvent::Resize(width, height)) => {
                     app.set_terminal_size(width, height);
@@ -269,6 +311,22 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
                     return Flow::Continue;
                 }
                 // Stale directory snapshot: ignore without redrawing.
+            },
+            recv(channels.search) -> message => {
+                if let Ok(update) = message
+                    && app.apply_search_update(update)
+                {
+                    return Flow::Continue;
+                }
+                // Stale search update: ignore without redrawing.
+            },
+            recv(channels.operation) -> message => {
+                if let Ok(event) = message
+                    && app.apply_op_event(event)
+                {
+                    return Flow::Continue;
+                }
+                // Stale operation event: ignore without redrawing.
             },
             recv(channels.fs) -> message => {
                 if let Ok(change) = message
@@ -293,6 +351,17 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
                 Err(_) => return Flow::Quit,
             },
         }
+    }
+}
+
+fn action_to_flow(action: Action) -> Flow {
+    match action {
+        Action::Continue => Flow::Continue,
+        Action::Quit => Flow::Quit,
+        Action::OpenEditor(path) => Flow::OpenEditor(path),
+        Action::RunExecutable(path) => Flow::RunExecutable(path),
+        Action::SetMouseCapture(enabled) => Flow::SetMouseCapture(enabled),
+        Action::CopyToClipboard(text) => Flow::CopyToClipboard(text),
     }
 }
 
