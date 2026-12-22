@@ -10,7 +10,7 @@ into `~/.local/bin`, falling back to `cargo install --locked --git` when no preb
 binary is available:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh | sh
 ```
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds

@@ -44,7 +44,7 @@ workers and bounded resource usage.
 Install the latest prebuilt binary into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh | sh
 ```
 
 Or install directly with Cargo:
@@ -58,7 +58,7 @@ prebuilt binary is available for your platform, it falls back to building from s
 with `cargo`. Pass `--dir <DIR>` or `--version <TAG>` after `sh -s --`, for example:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh \
+curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh \
   | sh -s -- --dir ~/.local/bin --version v0.1.0
 ```
 

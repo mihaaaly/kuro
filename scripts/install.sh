@@ -26,7 +26,7 @@ Environment:
   KURO_DOWNLOAD_BASE_URL     Override the release download base URL
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/main/scripts/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh | sh
   sh scripts/install.sh --dir ~/.local/bin --version v0.1.0
 USAGE
 }
