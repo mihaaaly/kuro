@@ -33,23 +33,22 @@ inside the TUI's terminal.
   - `cargo test`
   - plus the milestone's own manual/automated verification.
 
-## Phase Overview and Rough Effort
+## Phase Overview
 
-| Milestone | Theme | Est. work |
-|-----------|-------|-----------|
-| 5 | Terminal-native opening + fullscreen image viewer | 2–3 days |
-| 6 | Async filesystem core + terminal lifecycle hardening | 2–3 days |
-| 7 | Navigation, search, multi-select, tabs | 3–5 days |
-| 8 | Complete file operations: trash, undo, progress, conflicts, permissions | 4–6 days |
-| 9 | Rich terminal previews: hex, archives, PDF, text encodings, media metadata | 5–8 days |
-| 10 | Config, themes, keymaps, handler registry | 2–4 days |
-| 11 | Extensibility, external terminal tools, shell integration | 2–3 days |
-| 12 | Performance, memory, security, reliability hardening | 3–4 days |
-| 13 | Test infrastructure, PTY/tmux harness, CI | 2–4 days |
-| 14 | Documentation, packaging, release polish | 1–2 days |
+| Milestone | Theme |
+|-----------|-------|
+| 5 | Terminal-native opening + fullscreen image viewer |
+| 6 | Async filesystem core + terminal lifecycle hardening |
+| 7 | Navigation, search, multi-select, tabs |
+| 8 | Complete file operations: trash, undo, progress, conflicts, permissions |
+| 9 | Rich terminal previews: hex, archives, PDF, text encodings, media metadata |
+| 10 | Config, themes, keymaps, handler registry |
+| 11 | Extensibility, external terminal tools, shell integration |
+| 12 | Performance, memory, security, reliability hardening |
+| 13 | Test infrastructure, PTY/tmux harness, CI |
+| 14 | Documentation, packaging, release polish |
 
-Sequential total: roughly 26–42 focused developer-days. Each milestone ships as a
-working, verified increment.
+Each milestone ships as a working, verified increment.
 
 ---
 
