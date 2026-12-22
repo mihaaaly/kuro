@@ -1,4 +1,4 @@
-//! Lightweight input and confirmation modal overlays.
+//! Lightweight input, confirmation, and metadata modal overlays.
 
 use std::path::PathBuf;
 
@@ -7,6 +7,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Clear, Paragraph};
+
+use crate::fs;
+use crate::preview::MetadataInfo;
 
 /// What an input modal is collecting text for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,25 +32,19 @@ pub enum ModalState {
         name: String,
         is_dir: bool,
     },
+    ConfirmRun {
+        path: PathBuf,
+        name: String,
+    },
+    Metadata {
+        info: MetadataInfo,
+        note: String,
+    },
 }
 
 /// Renders the active modal centered over the main UI.
 pub fn render(frame: &mut Frame, modal: &ModalState) {
     let area = frame.area();
-    let height = match modal {
-        ModalState::Input { .. } => 6,
-        ModalState::ConfirmDelete { is_dir, .. } => {
-            if *is_dir {
-                7
-            } else {
-                6
-            }
-        }
-    };
-    let width = area.width.saturating_sub(4).clamp(1, 64);
-    let rect = centered_rect(area, width, height.min(area.height));
-    frame.render_widget(Clear, rect);
-
     let (title, lines) = match modal {
         ModalState::Input { purpose, value } => match purpose {
             InputPurpose::NewEntry => (
@@ -106,7 +103,60 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
             }
             ("Confirm delete", lines)
         }
+        ModalState::ConfirmRun { name, .. } => (
+            "Run executable",
+            vec![
+                Line::styled(
+                    format!("Run executable '{name}' in the terminal?"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "The TUI will be suspended while it runs.",
+                    Style::default().fg(Color::Yellow),
+                ),
+                Line::styled(
+                    "y confirm · n / Esc cancel",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ],
+        ),
+        ModalState::Metadata { info, note } => {
+            let size = if info.is_dir {
+                "-".to_string()
+            } else {
+                fs::format_size(info.size)
+            };
+            (
+                "File details",
+                vec![
+                    Line::styled(
+                        info.name.clone(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                    Line::raw(format!("Type: {}", info.kind)),
+                    Line::raw(format!("Size: {size}")),
+                    Line::raw(format!(
+                        "Permissions: {}",
+                        fs::format_permissions(info.mode)
+                    )),
+                    Line::raw(format!("Path: {}", info.path.display())),
+                    Line::raw(""),
+                    Line::styled(note.clone(), Style::default().fg(Color::Yellow)),
+                    Line::styled(
+                        "Esc / q / Enter close",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ],
+            )
+        }
     };
+
+    let height = lines.len().saturating_add(2).min(usize::from(area.height));
+    let height = u16::try_from(height).unwrap_or(area.height);
+    let width = area.width.saturating_sub(4).clamp(1, 64);
+    let rect = centered_rect(area, width, height.min(area.height));
+    frame.render_widget(Clear, rect);
 
     let block = Block::bordered().title(title);
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);

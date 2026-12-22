@@ -3,23 +3,26 @@
 mod app;
 mod event;
 mod fs;
+mod open;
 mod preview;
 mod ui;
+mod viewer;
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crossbeam_channel::Receiver;
 use ratatui::DefaultTerminal;
+use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
 use crate::app::{Action, AppState};
 use crate::event::AppEvent;
 use crate::preview::PreviewRegistry;
-use crate::preview::worker::{PreviewResult, PreviewWorker};
+use crate::preview::worker::{PreviewWorker, WorkerResult};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
@@ -66,6 +69,7 @@ fn main() -> io::Result<()> {
     })
     .unwrap_or_else(|_| Picker::halfblocks());
     let mut app = AppState::new(&start);
+    app.set_editor(open::configured_editor());
     let mut terminal = ratatui::try_init()?;
     let result = run(&mut terminal, &mut app, picker);
     ratatui::restore();
@@ -82,7 +86,7 @@ enum Flow {
     Continue,
     Quit,
     OpenEditor(PathBuf),
-    OpenExternal(PathBuf),
+    RunExecutable(PathBuf),
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io::Result<()> {
@@ -95,34 +99,55 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
     app.attach_preview_worker(worker);
 
     loop {
+        if app.take_needs_clear() {
+            force_full_redraw(terminal)?;
+        }
         terminal.draw(|frame| ui::render(frame, app))?;
         match wait_for_update(&input_rx, &result_rx, app) {
             Flow::Continue => {}
             Flow::Quit => return Ok(()),
             Flow::OpenEditor(path) => {
-                suspend_for_editor(terminal, app, &input, &input_rx, &path)?;
-            }
-            Flow::OpenExternal(path) => {
-                if let Err(err) = open_external(&path) {
+                if let Err(err) =
+                    suspend_and_run(terminal, app, &input, &input_rx, || open_in_editor(&path))
+                {
                     app.status_error = Some(format!("{}: {err}", path.display()));
+                }
+            }
+            Flow::RunExecutable(path) => {
+                let cwd = app.cwd.clone();
+                let display_path = path.clone();
+                if let Err(err) = suspend_and_run(terminal, app, &input, &input_rx, || {
+                    run_executable(&path, &cwd)
+                }) {
+                    app.status_error = Some(format!("{}: {err}", display_path.display()));
                 }
             }
         }
     }
 }
 
-/// Releases the terminal, runs `$EDITOR`, then restores the TUI.
-fn suspend_for_editor(
+/// Clears the terminal and resets Ratatui's back buffer without issuing a
+/// cursor-position (DSR) query. Used when leaving fullscreen views so
+/// graphics protocols do not leave artifacts behind.
+fn force_full_redraw(terminal: &mut DefaultTerminal) -> io::Result<()> {
+    let size = terminal.size()?;
+    terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+    Ok(())
+}
+
+/// Releases the terminal, runs `action`, then restores the TUI and reloads
+/// the directory. No DSR queries are issued on return.
+fn suspend_and_run(
     terminal: &mut DefaultTerminal,
     app: &mut AppState,
     input: &event::InputHandle,
     input_rx: &Receiver<AppEvent>,
-    path: &Path,
+    action: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     input.pause();
     ratatui::restore();
     let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
-    let editor_result = open_in_editor(path);
+    let action_result = action();
     *terminal = ratatui::try_init()?;
     crossterm::execute!(
         io::stdout(),
@@ -134,47 +159,16 @@ fn suspend_for_editor(
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
     app.reload_after_external_change();
-    if let Err(err) = editor_result {
-        app.status_error = Some(format!("{}: {err}", path.display()));
-    }
-    Ok(())
-}
-
-/// Opens a non-text file with the system default application. The child is
-/// reaped on a detached thread so the TUI stays responsive.
-fn open_external(path: &Path) -> io::Result<()> {
-    let opener = std::env::var("OPENER")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                "open".to_string()
-            } else {
-                "xdg-open".to_string()
-            }
-        });
-    let mut parts = opener.split_whitespace();
-    let program = parts.next().unwrap_or("xdg-open");
-    let mut child = Command::new(program)
-        .args(parts)
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    action_result
 }
 
 fn open_in_editor(path: &Path) -> io::Result<()> {
-    let editor = std::env::var("EDITOR")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string());
+    let editor = crate::open::configured_editor()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "$EDITOR is not set"))?;
     let mut parts = editor.split_whitespace();
-    let program = parts.next().unwrap_or("vi");
+    let program = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "$EDITOR is empty"))?;
     let status = Command::new(program).args(parts).arg(path).status()?;
     if status.success() {
         Ok(())
@@ -183,10 +177,22 @@ fn open_in_editor(path: &Path) -> io::Result<()> {
     }
 }
 
+fn run_executable(path: &Path, cwd: &Path) -> io::Result<()> {
+    let status = Command::new(path).current_dir(cwd).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} exited with {status}",
+            path.display()
+        )))
+    }
+}
+
 /// Blocks until an input, resize, or fresh preview result changes app state.
 fn wait_for_update(
     input_rx: &Receiver<AppEvent>,
-    result_rx: &Receiver<PreviewResult>,
+    result_rx: &Receiver<WorkerResult>,
     app: &mut AppState,
 ) -> Flow {
     loop {
@@ -197,7 +203,7 @@ fn wait_for_update(
                         Action::Continue => Flow::Continue,
                         Action::Quit => Flow::Quit,
                         Action::OpenEditor(path) => Flow::OpenEditor(path),
-                        Action::OpenExternal(path) => Flow::OpenExternal(path),
+                        Action::RunExecutable(path) => Flow::RunExecutable(path),
                     };
                 }
                 Ok(AppEvent::Resize(width, height)) => {
@@ -208,11 +214,11 @@ fn wait_for_update(
             },
             recv(result_rx) -> message => {
                 if let Ok(result) = message
-                    && app.apply_preview_result(result)
+                    && app.apply_worker_result(result)
                 {
                     return Flow::Continue;
                 }
-                // Stale preview result: ignore without redrawing.
+                // Stale worker result: ignore without redrawing.
             },
         }
     }

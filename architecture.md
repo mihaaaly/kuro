@@ -57,7 +57,7 @@ happens inside the terminal:
 - **Concurrency & Caching:** `std::thread`, `crossbeam-channel`, `lru`
 - **Config:** `serde` + `toml` (added via `cargo add`)
 - **Watcher:** `notify` (debounced, off the UI thread)
-- **Classification:** extension checks + magic-byte sniffing (`infer` if adopted)
+- **Classification:** extension checks + magic-byte sniffing (`infer` 0.22)
 - **Archives:** `zip`, `tar`, `flate2`, `xz2`, `zstd` (feature-scoped; size/traversal
   guards mandatory)
 - **PDF:** embedded renderer spike, or optional terminal-safe CLI (`pdftoppm`/
@@ -106,6 +106,7 @@ src/
 ├── event.rs                # Unified AppEvent (Input, Resize, Preview, FsChange, OpProgress)
 ├── config.rs               # TOML config, keymaps, themes, handler registry
 ├── open.rs                 # FileKind classification + terminal open dispatch
+├── viewer.rs               # View stack, fullscreen image viewer + pager state
 ├── fs/
 │   ├── mod.rs              # FileEntry model, sorting, filtering, path utils
 │   ├── dir.rs              # Async directory reader worker
@@ -115,7 +116,7 @@ src/
 │   ├── watcher.rs          # Debounced filesystem watcher
 │   └── search.rs           # Incremental filter + recursive search worker
 ├── preview/
-│   ├── mod.rs              # Previewer trait, registry, PreviewContent, FileKind
+│   ├── mod.rs              # Previewer trait, registry, PreviewContent
 │   ├── worker.rs           # Generation cancellation, bounded channels, LRU caches
 │   ├── text.rs             # Text/encoding/highlight (64 KB cap, 8 KB sniff)
 │   ├── image.rs            # Image decode/resize + viewer protocol prep

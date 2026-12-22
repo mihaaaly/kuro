@@ -3,6 +3,7 @@
 pub mod list;
 pub mod modal;
 pub mod preview;
+pub mod viewer;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -36,8 +37,20 @@ pub fn preview_inner_area(terminal_area: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// Renders the full application frame: three columns plus a bottom status bar.
-pub fn render(frame: &mut Frame, app: &AppState) {
+/// Renders the full application frame: either the 3-column browse view or
+/// the top fullscreen view, with any modal overlay on top.
+pub fn render(frame: &mut Frame, app: &mut AppState) {
+    if app.is_browsing() {
+        render_browse(frame, app);
+    } else {
+        viewer::render(frame, app);
+    }
+    if let Some(modal) = &app.modal {
+        modal::render(frame, modal);
+    }
+}
+
+fn render_browse(frame: &mut Frame, app: &AppState) {
     let (parent_area, current_area, preview_area, status_area) = split_areas(frame.area());
 
     list::render(
@@ -61,9 +74,6 @@ pub fn render(frame: &mut Frame, app: &AppState) {
     );
     preview::render(frame, preview_area, app);
     render_status_bar(frame, status_area, app);
-    if let Some(modal) = &app.modal {
-        modal::render(frame, modal);
-    }
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {

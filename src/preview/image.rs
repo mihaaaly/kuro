@@ -4,7 +4,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use image::{DynamicImage, ImageReader};
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
 use lru::LruCache;
 use ratatui::layout::Size;
 use ratatui_image::picker::Picker;
@@ -20,6 +22,16 @@ pub const SUPPORTED_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"
 
 /// Maximum number of decoded source images kept in memory.
 pub const IMAGE_CACHE_CAPACITY: usize = 8;
+
+/// Hard pixel-dimension cap protecting against decompression bombs.
+pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Hard allocation cap for a single decoded image (256 MiB).
+pub const MAX_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Hard cap on a rendered viewer viewport in pixels.
+pub const MAX_VIEWPORT_PIXELS: u64 = 64_000_000;
+/// Lower and upper bounds for manual viewer zoom factors.
+pub const MIN_VIEW_SCALE: f64 = 1e-4;
+pub const MAX_VIEW_SCALE: f64 = 4096.0;
 
 /// Default cell area used when no explicit pane size is supplied.
 const DEFAULT_IMAGE_SIZE: Size = Size::new(80, 24);
@@ -70,10 +82,62 @@ impl fmt::Debug for ImagePreview {
     }
 }
 
+/// Zoom mode for the fullscreen image viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ZoomMode {
+    /// Scale the image to fit the current viewport (allowing upscaling).
+    #[default]
+    Fit,
+    /// Manual scale factor where `1.0` is 100% (one image pixel per
+    /// terminal pixel).
+    Manual(f64),
+}
+
+/// Parameters sent to the worker for a fullscreen viewer render.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewerRenderParams {
+    /// Cell area available for the image (excluding the status line).
+    pub viewport: Size,
+    /// Clockwise quarter turns applied after EXIF orientation.
+    pub rotation: u8,
+    pub zoom: ZoomMode,
+    /// Image offset from centered, in screen pixels (positive moves the
+    /// image right/down).
+    pub pan: (i32, i32),
+}
+
+/// A pre-encoded fullscreen viewer frame.
+pub struct ViewerImage {
+    pub path: PathBuf,
+    pub protocol: StatefulProtocol,
+    pub viewport: Size,
+    /// Pan actually used after clamping to the image bounds.
+    pub pan: (i32, i32),
+    /// Effective scale factor applied to source pixels.
+    pub scale: f64,
+    /// Rotated source image dimensions in pixels.
+    pub image_size: (u32, u32),
+    /// Viewport dimensions in terminal pixels.
+    pub viewport_pixels: (u32, u32),
+}
+
+impl fmt::Debug for ViewerImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ViewerImage")
+            .field("path", &self.path)
+            .field("viewport", &self.viewport)
+            .field("pan", &self.pan)
+            .field("scale", &self.scale)
+            .field("image_size", &self.image_size)
+            .field("viewport_pixels", &self.viewport_pixels)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Decodes supported image files and prepares them for rendering.
 pub struct ImagePreviewer {
     picker: Picker,
-    decoded: Mutex<LruCache<PathBuf, Arc<DynamicImage>>>,
+    decoded: Mutex<LruCache<(PathBuf, u8), Arc<DynamicImage>>>,
 }
 
 impl ImagePreviewer {
@@ -87,23 +151,106 @@ impl ImagePreviewer {
         }
     }
 
+    /// Drops cached decoded/rotated source images.
+    pub fn clear_decoded(&self) {
+        let mut cache = self
+            .decoded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.clear();
+    }
+
     fn cached_decode(&self, path: &Path) -> Result<Arc<DynamicImage>, String> {
+        self.cached_decoded(path, 0)
+    }
+
+    fn cached_decoded(&self, path: &Path, rotation: u8) -> Result<Arc<DynamicImage>, String> {
+        let quarter_turns = rotation % 4;
+        let key = (path.to_path_buf(), quarter_turns);
         {
             let mut cache = self
                 .decoded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(image) = cache.get(path) {
+            if let Some(image) = cache.get(&key) {
                 return Ok(Arc::clone(image));
             }
         }
-        let image = Arc::new(decode_image(path)?);
+        let image = if quarter_turns == 0 {
+            Arc::new(decode_image(path)?)
+        } else {
+            let base = self.cached_decoded(path, 0)?;
+            let rotated = match quarter_turns {
+                1 => base.rotate90(),
+                2 => base.rotate180(),
+                3 => base.rotate270(),
+                _ => unreachable!("rotation is modulo 4"),
+            };
+            Arc::new(rotated)
+        };
         let mut cache = self
             .decoded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.put(path.to_path_buf(), Arc::clone(&image));
+        cache.put(key, Arc::clone(&image));
         Ok(image)
+    }
+
+    /// Renders a fullscreen viewer frame on the worker thread.
+    pub fn render_viewer(
+        &self,
+        path: &Path,
+        params: &ViewerRenderParams,
+    ) -> Result<ViewerImage, String> {
+        if params.viewport.width == 0 || params.viewport.height == 0 {
+            return Err("image viewport is empty".to_string());
+        }
+        let source = self.cached_decoded(path, params.rotation % 4)?;
+        let font = self.picker.font_size();
+        let font_w = u32::from(font.width.max(1));
+        let font_h = u32::from(font.height.max(1));
+        let vp_w = u32::from(params.viewport.width).saturating_mul(font_w);
+        let vp_h = u32::from(params.viewport.height).saturating_mul(font_h);
+        if vp_w == 0 || vp_h == 0 {
+            return Err("image viewport is empty".to_string());
+        }
+        if u64::from(vp_w).saturating_mul(u64::from(vp_h)) > MAX_VIEWPORT_PIXELS {
+            return Err("image viewport exceeds pixel limit".to_string());
+        }
+
+        let (viewport_w, viewport_h) = (vp_w, vp_h);
+        let (source_w, source_h) = (source.width().max(1), source.height().max(1));
+        let fit_scale = (f64::from(viewport_w) / f64::from(source_w))
+            .min(f64::from(viewport_h) / f64::from(source_h));
+        let scale = match params.zoom {
+            ZoomMode::Fit => fit_scale,
+            ZoomMode::Manual(value) => value,
+        };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE)
+        } else {
+            fit_scale
+        };
+
+        let (output, effective_pan) =
+            render_view_image(&source, (viewport_w, viewport_h), scale, params.pan);
+
+        let mut protocol = self.picker.new_resize_protocol(output);
+        let resize = Resize::Fit(None);
+        let target = protocol.size_for(resize.clone(), params.viewport);
+        protocol.resize_encode(&resize, target);
+        if let Some(Err(err)) = protocol.last_encoding_result() {
+            return Err(format!("{}: {err}", path.display()));
+        }
+        Ok(ViewerImage {
+            path: path.to_path_buf(),
+            protocol,
+            viewport: params.viewport,
+            pan: effective_pan,
+            scale,
+            image_size: (source_w, source_h),
+            viewport_pixels: (viewport_w, viewport_h),
+        })
     }
 }
 
@@ -149,11 +296,74 @@ impl Previewer for ImagePreviewer {
 }
 
 fn decode_image(path: &Path) -> Result<DynamicImage, String> {
-    let reader = ImageReader::open(path)
+    let metadata = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let mut reader = ImageReader::open(path)
         .map_err(|err| err.to_string())?
         .with_guessed_format()
         .map_err(|err| err.to_string())?;
-    reader.decode().map_err(|err| err.to_string())
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|err| err.to_string())?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// Crops, scales, and pans `source` into a viewport-sized output image.
+/// Returns the image and the pan actually used after clamping.
+fn render_view_image(
+    source: &DynamicImage,
+    viewport_px: (u32, u32),
+    scale: f64,
+    pan: (i32, i32),
+) -> (DynamicImage, (i32, i32)) {
+    let (vp_w, vp_h) = (i64::from(viewport_px.0), i64::from(viewport_px.1));
+    let source_w = source.width().max(1);
+    let source_h = source.height().max(1);
+    let sw = ((f64::from(source_w) * scale).round() as i64).max(1);
+    let sh = ((f64::from(source_h) * scale).round() as i64).max(1);
+
+    let max_pan_x = ((sw - vp_w).max(0) / 2) as i32;
+    let max_pan_y = ((sh - vp_h).max(0) / 2) as i32;
+    let pan_x = pan.0.clamp(-max_pan_x, max_pan_x);
+    let pan_y = pan.1.clamp(-max_pan_y, max_pan_y);
+    let left = (vp_w - sw) / 2 + i64::from(pan_x);
+    let top = (vp_h - sh) / 2 + i64::from(pan_y);
+
+    let mut output = RgbaImage::from_pixel(viewport_px.0, viewport_px.1, Rgba([0, 0, 0, 0]));
+
+    let vis_x0 = left.max(0).min(vp_w) as u32;
+    let vis_x1 = (left + sw).max(0).min(vp_w) as u32;
+    let vis_y0 = top.max(0).min(vp_h) as u32;
+    let vis_y1 = (top + sh).max(0).min(vp_h) as u32;
+    if vis_x0 >= vis_x1 || vis_y0 >= vis_y1 {
+        return (DynamicImage::ImageRgba8(output), (pan_x, pan_y));
+    }
+
+    let src_x0 = (((f64::from(vis_x0) - left as f64) / scale).floor() as i64)
+        .clamp(0, i64::from(source_w) - 1) as u32;
+    let src_y0 = (((f64::from(vis_y0) - top as f64) / scale).floor() as i64)
+        .clamp(0, i64::from(source_h) - 1) as u32;
+    let src_x1 = (((f64::from(vis_x1) - left as f64) / scale).ceil() as i64)
+        .clamp(i64::from(src_x0) + 1, i64::from(source_w)) as u32;
+    let src_y1 = (((f64::from(vis_y1) - top as f64) / scale).ceil() as i64)
+        .clamp(i64::from(src_y0) + 1, i64::from(source_h)) as u32;
+    let crop_w = src_x1 - src_x0;
+    let crop_h = src_y1 - src_y0;
+    let dst_w = vis_x1 - vis_x0;
+    let dst_h = vis_y1 - vis_y0;
+    let crop = source.crop_imm(src_x0, src_y0, crop_w, crop_h);
+    let resized = crop.resize_exact(dst_w, dst_h, FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    image::imageops::overlay(&mut output, &rgba, i64::from(vis_x0), i64::from(vis_y0));
+    (DynamicImage::ImageRgba8(output), (pan_x, pan_y))
 }
 
 #[cfg(test)]
@@ -242,5 +452,65 @@ mod tests {
             }
             other => panic!("expected image preview, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_rejects_oversized_dimensions() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("huge.gif");
+        // GIF89a header declaring a 65535x65535 logical screen and immediate
+        // trailer: no pixel data needed to trigger the dimension limit.
+        fs::write(
+            &path,
+            [
+                b'G', b'I', b'F', b'8', b'9', b'a', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, b';',
+            ],
+        )
+        .unwrap();
+        assert!(decode_image(&path).is_err());
+    }
+
+    #[test]
+    fn render_view_image_crops_and_clamps_pan() {
+        let source = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            100,
+            50,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let (output, pan) = render_view_image(&source, (200, 100), 4.0, (999, -999));
+        assert_eq!(output.width(), 200);
+        assert_eq!(output.height(), 100);
+        // Scaled image is 400x200, so the maximum pan is 100x50.
+        assert_eq!(pan, (100, -50));
+
+        let (fit, pan) = render_view_image(&source, (200, 100), 2.0, (50, 0));
+        assert_eq!(fit.width(), 200);
+        assert_eq!(fit.height(), 100);
+        assert_eq!(pan, (0, 0));
+    }
+
+    #[test]
+    fn render_viewer_rotates_and_pans_off_ui_thread() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("wide.png");
+        let image = image::RgbaImage::from_pixel(8, 4, image::Rgba([0, 255, 0, 255]));
+        DynamicImage::ImageRgba8(image).save(&path).unwrap();
+
+        let previewer = ImagePreviewer::default();
+        let params = ViewerRenderParams {
+            viewport: Size::new(20, 10),
+            rotation: 1,
+            zoom: ZoomMode::Fit,
+            pan: (0, 0),
+        };
+        let rendered = previewer.render_viewer(&path, &params).unwrap();
+        assert_eq!(rendered.image_size, (4, 8));
+        assert_eq!(rendered.path, path);
+        assert!(
+            rendered
+                .protocol
+                .needs_resize(&Resize::Fit(None), Size::new(20, 10))
+                .is_none()
+        );
     }
 }

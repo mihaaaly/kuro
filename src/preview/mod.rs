@@ -32,7 +32,7 @@ impl Default for PreviewContext {
 }
 
 /// Metadata shown for binary or otherwise un-previewable entries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataInfo {
     pub path: PathBuf,
     pub name: String,
@@ -107,9 +107,24 @@ pub trait Previewer: Send + Sync {
     }
 }
 
+impl<T: Previewer + ?Sized> Previewer for std::sync::Arc<T> {
+    fn can_handle(&self, entry: &FileEntry) -> bool {
+        (**self).can_handle(entry)
+    }
+
+    fn preview(&self, entry: &FileEntry) -> PreviewContent {
+        (**self).preview(entry)
+    }
+
+    fn preview_with_context(&self, entry: &FileEntry, ctx: &PreviewContext) -> PreviewContent {
+        (**self).preview_with_context(entry, ctx)
+    }
+}
+
 /// Ordered set of previewers; the first one that can handle an entry wins.
 pub struct PreviewRegistry {
     previewers: Vec<Box<dyn Previewer>>,
+    image_previewer: std::sync::Arc<image::ImagePreviewer>,
 }
 
 impl PreviewRegistry {
@@ -120,14 +135,22 @@ impl PreviewRegistry {
 
     /// Registry with directory, image, and text previews.
     pub fn with_picker(picker: Picker) -> Self {
+        let image_previewer = std::sync::Arc::new(image::ImagePreviewer::new(picker));
         let mut registry = Self {
             previewers: Vec::new(),
+            image_previewer: std::sync::Arc::clone(&image_previewer),
         };
         // `register` inserts at the front, so add lower priority first.
         registry.register(Box::new(text::TextPreviewer::new()));
-        registry.register(Box::new(image::ImagePreviewer::new(picker)));
+        registry.register(Box::new(image_previewer));
         registry.register(Box::new(dir::DirPreviewer));
         registry
+    }
+
+    /// Shared image decoder used by both pane previews and the fullscreen
+    /// viewer, keeping the decoded-image budget bounded in one cache.
+    pub fn image_previewer(&self) -> std::sync::Arc<image::ImagePreviewer> {
+        std::sync::Arc::clone(&self.image_previewer)
     }
 
     /// Registers a previewer with higher priority than existing ones.

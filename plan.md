@@ -8,17 +8,16 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–4):**
+**Completed (Milestones 1–5):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
 - Core CRUD, `$EDITOR` round-trip, `--cwd-file` shell `cd` integration.
-
-**Uncommitted working-tree work (to be revised):**
-- A partial "open with `xdg-open`" path (`Action::OpenExternal`, `$OPENER`) exists.
-  This contradicts the terminal-only goal and must be replaced by the built-in
-  terminal opening/viewer framework in Milestone 5. Keep the unrelated robustness
-  fixes (`Terminal::clear` DSR removal, 250 ms picker query timeout).
+- Terminal-native opening: `FileKind` classification (extension on UI, cached magic-byte
+  sniffing with `infer` on the worker), view stack, fullscreen image viewer
+  (zoom/pan/rotate/EXIF/orientation/size caps), read-only pager fallback, executable
+  confirmation + terminal run, metadata overlays; GUI opener path removed.
+- Robust terminal suspension/restore without DSR queries; bounded 250 ms capability probe.
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.
@@ -347,9 +346,9 @@ weird filesystems; terminal state is always restored.
    make everything remappable.
 6. **Terminal program policy:** Only commands explicitly configured as handlers or
    `$EDITOR` may suspend the TUI; no automatic GUI openers, no PATH-based GUI fallback.
-7. **Existing working-tree code:** Before starting M5 implementation, remove the
-   `xdg-open`/`OPENER` external path (or restrict it to configured terminal commands)
-   and keep the terminal-lifecycle robustness fixes.
+7. **Existing working-tree code:** Resolved in M5 — the `xdg-open`/`OPENER` external
+   path was removed and replaced by terminal-native classification/dispatch; the
+   terminal-lifecycle robustness fixes were kept.
 
 ## Definition of Done ("Full Terminal File Manager")
 

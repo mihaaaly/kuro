@@ -85,6 +85,13 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 /// Reads at most [`MAX_PREVIEW_BYTES`] plus one byte to detect truncation.
 /// Returns the capped bytes and whether the file was longer.
 pub fn read_limited(path: &Path) -> io::Result<(Vec<u8>, bool)> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let file = File::open(path)?;
     let mut reader = file.take((MAX_PREVIEW_BYTES + 1) as u64);
     let mut buf = Vec::new();
@@ -304,6 +311,12 @@ mod tests {
         let (lines, truncated) = preview_text(&path);
         assert!(lines.is_empty());
         assert!(!truncated);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn special_files_are_not_read() {
+        assert!(read_limited(Path::new("/dev/null")).is_err());
     }
 
     #[test]
