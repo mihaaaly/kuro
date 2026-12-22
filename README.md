@@ -1,65 +1,104 @@
+<div align="center">
+
 # kuro
 
-A fast, low-resource, terminal-native file manager written in Rust with asynchronous
-previews and built-in terminal viewers.
+**A fast, terminal-native file manager with asynchronous previews and built-in viewers.**
 
-Everything stays inside the terminal. kuro never launches GUI apps or desktop openers
-(`xdg-open`, `open`, etc.): text opens in `$EDITOR` (or the built-in pager), while
-images, PDFs, archives, binaries, and media metadata open in TUI viewers.
+[![CI](https://github.com/mihaaaly/kuro/actions/workflows/ci.yml/badge.svg)](https://github.com/mihaaaly/kuro/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/rust-2024-orange.svg)](https://www.rust-lang.org/)
 
-## Features
+<p>
+  <img src="docs/preview.svg" alt="kuro terminal file manager screenshot" width="860">
+</p>
 
-- Three-pane browse view (parent, current, preview) with Vim-style navigation,
-  tabs, history, incremental filtering, recursive search, marks, sorting, and
-  optional mouse support.
-- Asynchronous, generation-cancelled preview and directory workers using
-  `std::thread` and bounded channels; near-zero idle CPU and bounded caches.
-- Built-in viewers for images (Kitty, Sixel, iTerm2, halfblock fallback), text
-  (syntax highlighting, encodings), hex dumps, archives (`zip`, `tar`, `tar.gz/xz/zst`),
-  PDFs (via poppler when available), and audio/video metadata.
-- File operations: create, rename, duplicate, copy, move, trash, permanent delete,
-  batch rename, permissions, symlinks, undo/redo, conflict prompts, and progress
-  with cancellation.
-- Configurable TOML settings, themes, remappable keys, handler rules, custom
-  actions, and external previewers/terminal tools.
-- Safe archive extraction with traversal/symlink/bomb guards, and terminal restore on
-  exit, signals, panic, and external command return.
+</div>
+
+kuro is a three-pane, keyboard-driven file manager written in Rust. Everything it opens
+stays in the terminal: no GUI launchers, no desktop openers. Directory navigation,
+previews, search, file operations, and viewers all run in one fast TUI with background
+workers and bounded resource usage.
+
+## Highlights
+
+- **Fast and event-driven** — asynchronous, generation-cancelled directory and preview
+  workers; no async runtime; near-zero idle CPU.
+- **Rich terminal previews** — syntax-highlighted text, directories, images
+  (Kitty/Sixel/iTerm2/halfblock fallback), PDFs, archives, hex dumps, and media metadata.
+- **Built-in viewers** — fullscreen image viewer, read-only pager, seeked hex viewer,
+  archive browser with safe extraction, and PDF viewer via poppler.
+- **Complete file management** — copy, move, rename, duplicate, touch, trash/permanent
+  delete, batch rename, chmod, symlinks, conflict prompts, progress with cancel, and
+  undo/redo.
+- **Navigation tools** — tabs, history, incremental filtering, recursive search, marks
+  and batch operations, sortable lists, and optional mouse support.
+- **Terminal-only by design** — text opens in `$EDITOR` or the internal pager; external
+  commands run only when explicitly configured through the TUI suspend/restore lifecycle.
+- **Configurable** — TOML config, themes, remappable keybindings, handler rules, custom
+  actions, and external previewers/terminal tools. GUI openers are rejected.
 
 ## Installation
 
-Requirements:
+### Requirements
 
 - Stable Rust toolchain with Rust 2024 edition support
 - A C compiler and `make` for the bundled compression crates
-- Optional: `poppler-utils` (`pdftoppm`, `pdftotext`, `pdfinfo`) for PDF rendering
+- Optional: `poppler-utils` (`pdftoppm`, `pdftotext`, `pdfinfo`) for PDF page rendering
 
-Build and install from source:
+### From source
 
 ```bash
+git clone https://github.com/mihaaaly/kuro.git
+cd kuro
 cargo install --path . --locked
-# or:
+```
+
+Or build and copy the release binary manually:
+
+```bash
 cargo build --release --locked
 install -Dm755 target/release/kuro ~/.local/bin/kuro
 ```
 
-See [docs/PACKAGING.md](docs/PACKAGING.md) and the manual page at
-[`man/kuro.1`](man/kuro.1) for packaging details.
+Prebuilt packaging layouts and release notes are in
+[docs/PACKAGING.md](docs/PACKAGING.md). The manual page is available at
+[`man/kuro.1`](man/kuro.1) (`man ./man/kuro.1`).
+
+### Shell integration
+
+Shell wrappers add `cd`-on-exit and completions. Source the file for your shell from
+your shell configuration:
+
+```bash
+# bash (~/.bashrc)
+source /path/to/kuro/contrib/kuro.bash
+
+# zsh (~/.zshrc)
+source /path/to/kuro/contrib/kuro.zsh
+
+# fish (~/.config/fish/config.fish)
+source /path/to/kuro/contrib/kuro.fish
+```
+
+For scripts, `--cwd-file`, `--print-cwd`, and `--print-selection` report the final
+directory and selection after the TUI exits.
 
 ## Usage
 
 ```bash
-kuro                                  # browse the current directory
-kuro ~/projects                       # start in a directory
-kuro ~/projects src                   # open multiple paths as tabs
-kuro --select src/main.rs .           # preselect an entry
-kuro --print-selection                # print the final selected path on exit
-kuro --write-config                   # write a documented config file
+kuro                              # browse the current directory
+kuro ~/projects                   # start in a directory
+kuro ~/projects src               # open multiple paths as tabs
+kuro --select src/main.rs .       # preselect an entry
+kuro --print-selection            # print the final selected path on exit
+kuro --write-config               # write a documented config file
 ```
 
-CLI options:
+### CLI
 
 ```text
 kuro [OPTIONS] [PATH ...]
+
   --select <PATH>       Preselect an entry in the first tab
   --cwd-file <PATH>     Write the final working directory to PATH on exit
   --print-cwd           Print the final working directory on exit
@@ -70,54 +109,83 @@ kuro [OPTIONS] [PATH ...]
   -V, --version         Print version
 ```
 
-Common keys:
+Multiple positional paths open as tabs; a file argument opens its parent directory with
+that file selected. See [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md) for the complete
+keymap and viewer controls.
 
-- `j`/`k` or arrows: move; `h`/`l`: parent/enter; `g`/`G`: first/last; `.`: hidden
-- `a`: new entry; `r`: rename; `c`: duplicate; `T`: touch; `P`: permissions; `L`: symlink
-- `y`/`d`/`p`: copy/cut/paste; `D`: trash; `Shift+D`: permanent delete; `u`/`U`: undo/redo
-- `Space`/`V`/`A`/`I`/`C`: marks and marking; `B`: batch rename
-- `/`: filter; `n`/`N`: matches; `f`: recursive search; `s`/`S`/`o`: sorting
-- `t`/`w`/`Tab`: tabs; `[`/`]`: history; `:`: command mode; `~`: home
-- `x`: hex viewer; `?`: help overlay; `q`/`Ctrl+C`: quit
+### Common keys
 
-Full keymap and viewer controls: [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md).
+| Keys | Action |
+|------|--------|
+| `j` / `k` or arrows | Move selection; `h` / `l` go to parent / enter |
+| `g` / `G`, `.` | First / last entry; toggle hidden files |
+| `a`, `r`, `c`, `T` | New entry, rename, duplicate, touch |
+| `y` / `d` / `p` | Copy / cut / paste (works with marks) |
+| `D` / `Shift+D` | Move to trash / permanent delete |
+| `u` / `U` | Undo / redo operation journal |
+| `Space`, `V`, `A`, `I`, `C` | Marks, range select, mark all, invert, clear |
+| `B`, `P`, `L` | Batch rename, permissions, create symlink |
+| `/`, `n` / `N`, `f` | Filter directory, next/previous match, recursive search |
+| `s` / `S` / `o` | Cycle sort key, reverse sort, directories-first |
+| `t` / `w` / `Tab` | New tab, close tab, cycle tabs |
+| `[` / `]` | Back / forward navigation history |
+| `:`, `~` | Command mode (`:cd`, `:path`), jump home |
+| `x`, `?` | Hex viewer, help overlay |
+| `q` / `Ctrl+C` | Quit |
 
 ## Terminal-only behavior
 
-`Enter` dispatches by file kind. External programs run only through `$EDITOR`,
-configured terminal handlers/actions, or `[external.*]` tools found on `PATH`; the TUI
-suspends and restores around them.
+`Enter` dispatches by file kind. External commands run only through `$EDITOR`,
+configured terminal handlers/actions, or `[external.*]` tools found on `PATH`, using a
+managed suspend/restore of the TUI.
 
-- Directories navigate; text files open in `$EDITOR` or the built-in pager.
-- Images open in the fullscreen viewer with zoom, pan, rotate, EXIF, and GIF frames.
-- Binaries open in a seeked hex viewer; archives open in a browser with safe extraction.
-- PDFs use `pdftoppm`/`pdftotext` when available, with metadata fallback.
-- Audio/video metadata is probed in pure Rust; optional terminal players can be configured.
-- Special files (FIFOs, sockets, devices) skip content previews.
+- **Directories** navigate.
+- **Text/source** opens in `$EDITOR` (or configured `editor`); without an editor, the
+  built-in read-only pager opens with encoding detection, search, wrap, and line numbers.
+- **Images** (`png`, `jpg`/`jpeg`, `webp`, `gif`) open in the fullscreen viewer with
+  zoom, fit, rotate, pan, EXIF metadata, and GIF frame stepping.
+- **Binary files** open in a seeked, paged hex viewer with byte/string search.
+- **Archives** (`zip`, `tar`, `tar.gz/xz/zst`, single-stream compressed files) open in a
+  browser with entry previews and guarded extraction.
+- **PDFs** render pages with `pdftoppm` when available, falling back to `pdftotext` or
+  metadata.
+- **Audio/video** show pure-Rust metadata previews; terminal-safe external players can be
+  configured.
+- **Special files** (FIFOs, sockets, devices) skip content previews.
 
 ## Configuration
 
-Create `~/.config/kuro/config.toml` (`$XDG_CONFIG_HOME/kuro/config.toml` when set), or
-generate a starter file with `kuro --write-config`. Use `--config <PATH>` for another
-file. See [docs/CONFIG.md](docs/CONFIG.md) for all options, themes, keybindings,
-handlers, custom actions, and external previewers.
-
-## Shell integration
-
-Shell wrappers and completions are in [`contrib/`](contrib). Source the wrapper for
-your shell to make `kuro` change the shell's working directory on exit:
+kuro reads `~/.config/kuro/config.toml` (or `$XDG_CONFIG_HOME/kuro/config.toml`), and
+`--config <PATH>` loads another file. Generate a documented starter config with:
 
 ```bash
-# bash (~/.bashrc)
-source /path/to/kuro/contrib/kuro.bash
-# zsh (~/.zshrc)
-source /path/to/kuro/contrib/kuro.zsh
-# fish (~/.config/fish/config.fish)
-source /path/to/kuro/contrib/kuro.fish
+kuro --write-config
 ```
 
-For scripts, `--cwd-file`, `--print-cwd`, and `--print-selection` provide the final
-directory/selection after the TUI exits.
+Example:
+
+```toml
+version = 1
+hidden_files = false
+mouse = false
+
+[sort]
+key = "name"
+reverse = false
+dirs_first = true
+
+[preview]
+text_max_bytes = 65536
+cache_entries = 32
+
+[theme]
+name = "default"    # default | light | high-contrast | solarized
+depth = "auto"      # auto | truecolor | 256 | 16
+```
+
+Invalid configs are reported in the status bar while kuro starts with defaults. The
+complete reference for options, themes, keybindings, handlers, custom actions, and
+external previewers is in [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Development
 
@@ -127,17 +195,27 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-See [docs/TESTING.md](docs/TESTING.md) for test layers, PTY/tmux harnesses, and
-snapshots, [docs/MANUAL_CHECKLIST.md](docs/MANUAL_CHECKLIST.md) for real-terminal
-checks, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for performance/resource results.
-`scripts/perf-check.sh` runs the repeatable benchmark and idle CPU/RSS checks.
+Additional suites:
+
+```bash
+cargo test ui_snapshot
+cargo test property_tests
+cargo test --test pty_smoke -- --nocapture
+cargo test --test tmux_integration -- --nocapture --test-threads=1
+bash scripts/test-shell-wrappers.sh
+scripts/perf-check.sh
+```
+
+See [docs/TESTING.md](docs/TESTING.md) for the test layout, PTY/tmux harnesses, and
+snapshot workflow; [docs/MANUAL_CHECKLIST.md](docs/MANUAL_CHECKLIST.md) for real-terminal
+checks; and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for performance and resource results.
 
 ## Documentation
 
-- [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md) — full keymap and remapping
-- [docs/CONFIG.md](docs/CONFIG.md) — configuration reference
-- [man/kuro.1](man/kuro.1) — manual page (`man ./man/kuro.1`)
-- [docs/PACKAGING.md](docs/PACKAGING.md) — packaging and release notes
+- [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md) — complete default keymap and remapping
+- [docs/CONFIG.md](docs/CONFIG.md) — configuration reference and examples
+- [docs/PACKAGING.md](docs/PACKAGING.md) — install layouts and release notes
+- [man/kuro.1](man/kuro.1) — manual page
 - [CHANGELOG.md](CHANGELOG.md) — release history
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution guidelines
 
