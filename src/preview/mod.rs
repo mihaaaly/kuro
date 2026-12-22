@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod archive_worker;
 pub mod dir;
+pub mod external;
 pub mod hex;
 pub mod image;
 pub mod media;
@@ -17,6 +18,7 @@ use ratatui::text::Line;
 use ratatui_image::picker::Picker;
 
 use crate::fs::FileEntry;
+use crate::preview::external::{ExternalPreviewer, ExternalPreviewerSpec};
 
 /// Maximum number of entries rendered for a directory preview.
 pub const MAX_DIR_PREVIEW_ENTRIES: usize = 200;
@@ -102,6 +104,10 @@ impl PreviewContent {
 
 /// A preview provider. Implementations must be cheap to call from the worker
 /// thread and must never run on the UI thread.
+///
+/// The default methods keep in-process previewers simple; command-backed
+/// previewers can override [`Previewer::preview_cancellable`] to stop work
+/// promptly when a newer request supersedes them.
 pub trait Previewer: Send + Sync {
     fn can_handle(&self, entry: &FileEntry) -> bool;
     fn preview(&self, entry: &FileEntry) -> PreviewContent;
@@ -109,6 +115,18 @@ pub trait Previewer: Send + Sync {
     /// Variant of [`Previewer::preview`] that receives terminal geometry.
     fn preview_with_context(&self, entry: &FileEntry, _ctx: &PreviewContext) -> PreviewContent {
         self.preview(entry)
+    }
+
+    /// Variant that also receives a cancellation probe polled by long-running
+    /// previewers. Returning early with an error is fine; the worker drops
+    /// stale generations anyway.
+    fn preview_cancellable(
+        &self,
+        entry: &FileEntry,
+        ctx: &PreviewContext,
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> PreviewContent {
+        self.preview_with_context(entry, ctx)
     }
 }
 
@@ -123,6 +141,15 @@ impl<T: Previewer + ?Sized> Previewer for std::sync::Arc<T> {
 
     fn preview_with_context(&self, entry: &FileEntry, ctx: &PreviewContext) -> PreviewContent {
         (**self).preview_with_context(entry, ctx)
+    }
+
+    fn preview_cancellable(
+        &self,
+        entry: &FileEntry,
+        ctx: &PreviewContext,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> PreviewContent {
+        (**self).preview_cancellable(entry, ctx, cancelled)
     }
 }
 
@@ -149,6 +176,22 @@ impl PreviewRegistry {
         text_max_bytes: usize,
         image_cache_entries: usize,
     ) -> Self {
+        Self::with_picker_and_config_and_previewers(
+            picker,
+            text_max_bytes,
+            image_cache_entries,
+            Vec::new(),
+        )
+    }
+
+    /// Registry with built-in previewers plus ordered external-command
+    /// previewers. External rules take priority in configured order.
+    pub fn with_picker_and_config_and_previewers(
+        picker: Picker,
+        text_max_bytes: usize,
+        image_cache_entries: usize,
+        external: Vec<ExternalPreviewerSpec>,
+    ) -> Self {
         let image_previewer = std::sync::Arc::new(image::ImagePreviewer::with_cache_capacity(
             picker,
             image_cache_entries,
@@ -164,8 +207,14 @@ impl PreviewRegistry {
         registry.register(Box::new(pdf::PdfPreviewer));
         registry.register(Box::new(archive::ArchivePreviewer));
         registry.register(Box::new(media::MediaPreviewer));
-        registry.register(Box::new(image_previewer));
+        registry.register(Box::new(image_previewer.clone()));
         registry.register(Box::new(dir::DirPreviewer));
+        for spec in external.into_iter().rev() {
+            registry.register(Box::new(ExternalPreviewer::new(
+                spec,
+                std::sync::Arc::clone(&image_previewer),
+            )));
+        }
         registry
     }
 
@@ -188,6 +237,17 @@ impl PreviewRegistry {
 
     /// Produces preview content for `entry` using terminal geometry.
     pub fn preview_with_context(&self, entry: &FileEntry, ctx: &PreviewContext) -> PreviewContent {
+        self.preview_with_context_cancellable(entry, ctx, &|| false)
+    }
+
+    /// Produces preview content while polling `cancelled` between blocking
+    /// steps (notably external command previewers).
+    pub fn preview_with_context_cancellable(
+        &self,
+        entry: &FileEntry,
+        ctx: &PreviewContext,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> PreviewContent {
         if entry.is_special {
             return PreviewContent::Metadata(MetadataInfo::from_entry(
                 entry,
@@ -196,7 +256,7 @@ impl PreviewRegistry {
         }
         for previewer in &self.previewers {
             if previewer.can_handle(entry) {
-                return previewer.preview_with_context(entry, ctx);
+                return previewer.preview_cancellable(entry, ctx, cancelled);
             }
         }
         let kind = if entry.is_dir { "Directory" } else { "File" };

@@ -35,52 +35,195 @@ use crate::signals::SignalHandle;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
-    start: Option<PathBuf>,
+    starts: Vec<PathBuf>,
+    select: Option<PathBuf>,
     cwd_file: Option<PathBuf>,
     config: Option<PathBuf>,
     write_config: bool,
+    print_cwd: bool,
+    print_selection: bool,
+    help: bool,
+    version: bool,
 }
 
-fn parse_args<I>(args: I) -> io::Result<CliArgs>
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartTarget {
+    dir: PathBuf,
+    select: Option<String>,
+}
+
+#[derive(Debug)]
+struct AppError {
+    code: u8,
+    message: String,
+}
+
+impl From<io::Error> for AppError {
+    fn from(err: io::Error) -> Self {
+        Self {
+            code: 1,
+            message: err.to_string(),
+        }
+    }
+}
+
+fn usage_error(message: impl Into<String>) -> AppError {
+    AppError {
+        code: 2,
+        message: message.into(),
+    }
+}
+
+fn usage_text() -> String {
+    format!(
+        "kuro {} — terminal-native file manager\n\n\
+Usage: kuro [OPTIONS] [PATH ...]\n\n\
+Arguments:\n  \
+  PATH ...              Start directories/files; extra paths open as tabs\n\n\
+Options:\n  \
+  --select <PATH>       Preselect an entry in the first tab\n  \
+  --cwd-file <PATH>     Write the final working directory to PATH on exit\n  \
+  --print-cwd           Print the final working directory on exit\n  \
+  --print-selection     Print the final selected path on exit (if any)\n  \
+  --config <PATH>       Use an alternate config file\n  \
+  --write-config        Write the default config and exit\n  \
+  -h, --help            Print this help and exit\n  \
+  -V, --version         Print version and exit\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn parse_args<I>(args: I) -> Result<CliArgs, AppError>
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut parsed = CliArgs::default();
-    let mut iter = args.into_iter();
+    let mut iter = args.into_iter().peekable();
+    let mut positional_only = false;
     while let Some(arg) = iter.next() {
         let text = arg.to_str();
-        if text == Some("--cwd-file") {
-            let Some(value) = iter.next() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--cwd-file requires a path",
-                ));
-            };
-            parsed.cwd_file = Some(PathBuf::from(value));
-        } else if text == Some("--config") {
-            let Some(value) = iter.next() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--config requires a path",
-                ));
-            };
-            parsed.config = Some(PathBuf::from(value));
-        } else if text == Some("--write-config") {
-            parsed.write_config = true;
-        } else if parsed.start.is_none() {
-            parsed.start = Some(PathBuf::from(arg));
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unexpected argument: {}", arg.to_string_lossy()),
-            ));
+        if positional_only {
+            parsed.starts.push(PathBuf::from(arg));
+            continue;
+        }
+        let take_value = |flag: &str,
+                          iter: &mut std::iter::Peekable<I::IntoIter>|
+         -> Result<OsString, AppError> {
+            iter.next()
+                .ok_or_else(|| usage_error(format!("{flag} requires a path")))
+        };
+        match text {
+            Some("--") => {
+                positional_only = true;
+            }
+            Some("--cwd-file") => {
+                parsed.cwd_file = Some(PathBuf::from(take_value("--cwd-file", &mut iter)?));
+            }
+            Some("--config") => {
+                parsed.config = Some(PathBuf::from(take_value("--config", &mut iter)?));
+            }
+            Some("--select") => {
+                let value = take_value("--select", &mut iter)?;
+                if value.is_empty() {
+                    return Err(usage_error("--select requires a non-empty path"));
+                }
+                parsed.select = Some(PathBuf::from(value));
+            }
+            Some("--write-config") => parsed.write_config = true,
+            Some("--print-cwd") => parsed.print_cwd = true,
+            Some("--print-selection") => parsed.print_selection = true,
+            Some("-h") | Some("--help") => parsed.help = true,
+            Some("-V") | Some("--version") => parsed.version = true,
+            Some(other) if other.starts_with('-') && other != "-" => {
+                return Err(usage_error(format!("unknown option: {other}")));
+            }
+            _ => parsed.starts.push(PathBuf::from(arg)),
         }
     }
     Ok(parsed)
 }
 
-fn main() -> io::Result<()> {
+fn target_for_path(arg: &Path, cwd: &Path) -> StartTarget {
+    let resolved = crate::fs::normalize_path(&cwd.join(arg));
+    match std::fs::metadata(&resolved) {
+        Ok(meta) if meta.is_dir() => StartTarget {
+            dir: resolved,
+            select: None,
+        },
+        Ok(_) => StartTarget {
+            dir: resolved
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| cwd.to_path_buf()),
+            select: resolved
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+        },
+        Err(_) => StartTarget {
+            dir: resolved,
+            select: None,
+        },
+    }
+}
+
+fn resolve_targets(cli: &CliArgs, cwd: &Path) -> Vec<StartTarget> {
+    let mut targets: Vec<StartTarget> = if cli.starts.is_empty() {
+        vec![StartTarget {
+            dir: crate::fs::normalize_path(cwd),
+            select: None,
+        }]
+    } else {
+        cli.starts
+            .iter()
+            .map(|arg| target_for_path(arg, cwd))
+            .collect()
+    };
+    if let Some(select) = &cli.select {
+        let base = targets
+            .first()
+            .map(|target| target.dir.clone())
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let path = if select.is_absolute() {
+            crate::fs::lexical_normalize(select)
+        } else {
+            crate::fs::lexical_normalize(&base.join(select))
+        };
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or(base);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        targets[0] = StartTarget { dir, select: name };
+    }
+    targets
+}
+
+fn main() -> std::process::ExitCode {
+    match real_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("kuro: {}", err.message);
+            if err.code == 2 {
+                eprintln!("Try 'kuro --help' for usage.");
+            }
+            std::process::ExitCode::from(err.code)
+        }
+    }
+}
+
+fn real_main() -> Result<(), AppError> {
     let cli = parse_args(std::env::args_os().skip(1))?;
+    if cli.help {
+        print!("{}", usage_text());
+        return Ok(());
+    }
+    if cli.version {
+        println!("kuro {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if cli.write_config {
         let target = cli
             .config
@@ -92,7 +235,10 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
             Err(err) => {
-                return Err(io::Error::other(err));
+                return Err(AppError {
+                    code: 1,
+                    message: err,
+                });
             }
         }
     }
@@ -100,15 +246,18 @@ fn main() -> io::Result<()> {
         Ok(config) => (config, None),
         Err(err) => (Config::default(), Some(format!("config: {err}"))),
     };
-    let start = cli
-        .start
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let targets = resolve_targets(&cli, &cwd);
+    let start_tabs: Vec<(PathBuf, Option<String>)> = targets
+        .iter()
+        .map(|target| (target.dir.clone(), target.select.clone()))
+        .collect();
     let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
         timeout_ms: 250,
         ..Default::default()
     })
     .unwrap_or_else(|_| Picker::halfblocks());
-    let mut app = AppState::new_with_config(&start, config.clone());
+    let mut app = AppState::new_with_targets(&start_tabs, config.clone());
     if let Some(error) = config_error {
         app.set_config_error(error);
     }
@@ -117,13 +266,27 @@ fn main() -> io::Result<()> {
     let mut terminal = terminal::init_terminal()?;
     let result = run(&mut terminal, &mut app, picker, &config);
     let restore_result = terminal::restore_terminal();
-    let write_result = match cli.cwd_file {
-        Some(path) => std::fs::write(&path, app.cwd.to_string_lossy().as_bytes()),
-        None => Ok(()),
-    };
+    let mut output_error = None;
+    if result.is_ok() {
+        if let Some(path) = &cli.cwd_file
+            && let Err(err) = std::fs::write(path, app.cwd.to_string_lossy().as_bytes())
+        {
+            output_error = Some(err);
+        }
+        if cli.print_cwd {
+            println!("{}", app.cwd.display());
+        }
+        if cli.print_selection
+            && let Some(entry) = app.selected_entry()
+        {
+            println!("{}", entry.path.display());
+        }
+    }
     result?;
     restore_result?;
-    write_result?;
+    if let Some(err) = output_error {
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -160,10 +323,12 @@ fn run(
     let mut input = event::spawn_input_thread()?;
     let input_rx = input.receiver().clone();
 
-    let registry = PreviewRegistry::with_picker_and_config(
+    let external_previewers = config.external_previewers().unwrap_or_default();
+    let registry = PreviewRegistry::with_picker_and_config_and_previewers(
         picker.clone(),
         config.preview.text_max_bytes,
         config.preview.image_cache_entries,
+        external_previewers,
     );
     let worker = PreviewWorker::spawn_with_config(
         registry,
@@ -494,34 +659,108 @@ mod tests {
     }
 
     #[test]
-    fn parses_start_path_and_cwd_file() {
-        let parsed = parse_args(args(&["--cwd-file", "/tmp/cwd", "/tmp/start"])).unwrap();
-        assert_eq!(parsed.start, Some(PathBuf::from("/tmp/start")));
-        assert_eq!(parsed.cwd_file, Some(PathBuf::from("/tmp/cwd")));
-
-        let parsed = parse_args(args(&["/tmp/start", "--cwd-file", "/tmp/cwd"])).unwrap();
-        assert_eq!(parsed.start, Some(PathBuf::from("/tmp/start")));
-        assert_eq!(parsed.cwd_file, Some(PathBuf::from("/tmp/cwd")));
-    }
-
-    #[test]
-    fn rejects_missing_cwd_file_value_and_extra_paths() {
-        assert!(parse_args(args(&["--cwd-file"])).is_err());
-        assert!(parse_args(args(&["a", "b"])).is_err());
-    }
-
-    #[test]
-    fn parses_config_and_write_config_flags() {
+    fn parses_start_paths_select_cwd_file_and_print_flags() {
         let parsed = parse_args(args(&[
-            "--config",
-            "/tmp/kuro.toml",
-            "--write-config",
-            "/tmp/start",
+            "--cwd-file",
+            "/tmp/cwd",
+            "--select",
+            "b.txt",
+            "--print-cwd",
+            "--print-selection",
+            "/tmp/a",
+            "/tmp/b",
         ]))
         .unwrap();
+        assert_eq!(
+            parsed.starts,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert_eq!(parsed.cwd_file, Some(PathBuf::from("/tmp/cwd")));
+        assert_eq!(parsed.select, Some(PathBuf::from("b.txt")));
+        assert!(parsed.print_cwd);
+        assert!(parsed.print_selection);
+    }
+
+    #[test]
+    fn parses_help_version_and_config_flags() {
+        let parsed = parse_args(args(&["--config", "/tmp/kuro.toml", "--write-config"])).unwrap();
         assert_eq!(parsed.config, Some(PathBuf::from("/tmp/kuro.toml")));
         assert!(parsed.write_config);
-        assert_eq!(parsed.start, Some(PathBuf::from("/tmp/start")));
+
+        assert!(parse_args(args(&["--help"])).unwrap().help);
+        assert!(parse_args(args(&["-h"])).unwrap().help);
+        assert!(parse_args(args(&["--version"])).unwrap().version);
+        assert!(parse_args(args(&["-V"])).unwrap().version);
         assert!(parse_args(args(&["--config"])).is_err());
+        assert!(parse_args(args(&["--select"])).is_err());
+        assert!(parse_args(args(&["--select", ""])).is_err());
+        assert_eq!(parse_args(args(&["--bogus"])).unwrap_err().code, 2);
+        let usage = usage_text();
+        assert!(usage.contains("--select"));
+        assert!(usage.contains("--print-cwd"));
+        assert!(usage.contains("--print-selection"));
+    }
+
+    #[test]
+    fn resolves_directory_file_and_extra_start_targets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("file.txt"), b"x").unwrap();
+        let cli = CliArgs {
+            starts: vec![
+                PathBuf::from("sub"),
+                PathBuf::from("file.txt"),
+                PathBuf::from("missing"),
+            ],
+            ..CliArgs::default()
+        };
+        let targets = resolve_targets(&cli, root);
+        assert_eq!(
+            targets[0],
+            StartTarget {
+                dir: crate::fs::normalize_path(&root.join("sub")),
+                select: None,
+            }
+        );
+        assert_eq!(
+            targets[1],
+            StartTarget {
+                dir: crate::fs::normalize_path(root),
+                select: Some("file.txt".to_string()),
+            }
+        );
+        assert_eq!(
+            targets[2].dir,
+            crate::fs::normalize_path(&root.join("missing"))
+        );
+        assert_eq!(targets[2].select, None);
+
+        let select_cli = CliArgs {
+            starts: vec![],
+            select: Some(PathBuf::from("sub")),
+            ..CliArgs::default()
+        };
+        let selected = resolve_targets(&select_cli, root);
+        assert_eq!(
+            selected[0],
+            StartTarget {
+                dir: crate::fs::normalize_path(root),
+                select: Some("sub".to_string()),
+            }
+        );
+
+        let absolute = CliArgs {
+            select: Some(root.join("file.txt")),
+            ..CliArgs::default()
+        };
+        let targets = resolve_targets(&absolute, root);
+        assert_eq!(
+            targets[0],
+            StartTarget {
+                dir: crate::fs::normalize_path(root),
+                select: Some("file.txt".to_string()),
+            }
+        );
     }
 }

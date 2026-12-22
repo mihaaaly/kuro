@@ -69,8 +69,40 @@ Supported options include:
   - `command = ["tool", "{path}"]` runs argv directly without a shell
   - `command = "tool {path}"` with `shell = true` runs `sh -c` (values are shell-quoted)
   - placeholders: `{path}`, `{dir}`, `{name}`, `{selected}`
-  - GUI openers (`xdg-open`, `open`, `gio open`, browsers, etc.) are rejected at
-    validation time; kuro stays terminal-only.
+  - GUI openers (`xdg-open`, `open`, `gio open`, browsers, image viewers, etc.) are
+    rejected at validation time; kuro stays terminal-only.
+- `[[actions]]` custom commands bound to keys (or to `[keybindings]` by action name):
+  `name`, optional `description`/`keys`, `command` (argv array or `shell = true` string).
+  Placeholders resolve against the selected entry, marks, and current directory; the
+  command runs suspended with the TUI restored afterwards and inherits the current
+  working directory.
+- `[[previewers]]` external-command previewers matched by `kind`, `extension`, `mime`
+  and/or `glob` with `command`, `output = "text" | "image"`, `timeout_ms` (50–30000,
+  default 2000), and `max_bytes` (default 64 KB text / 4 MB image, max 16 MB). Commands
+  run on the preview worker with bounded output and cooperative cancellation; image
+  output is decoded through the same bomb limits as built-in images.
+- `[external.media]`, `[external.image]`, `[external.pdf]` optional terminal-safe
+  external openers (for example `mpv --vo=tct` or `chafa`). A tool is only used when
+  its program is found on `PATH`; otherwise kuro falls back to its built-in viewer.
+  GUI variants (including `mpv` without a terminal `--vo=…`) are rejected.
+
+## CLI
+
+```text
+kuro [OPTIONS] [PATH ...]
+  --select <PATH>       Preselect an entry in the first tab
+  --cwd-file <PATH>     Write the final working directory to PATH on exit
+  --print-cwd           Print the final working directory on exit
+  --print-selection     Print the final selected path on exit (if any)
+  --config <PATH>       Use an alternate config file
+  --write-config        Write the default config and exit
+  -h, --help            Print help
+  -V, --version         Print version
+```
+
+Multiple positional paths open as tabs; a file argument starts in its parent directory
+with that file selected. Exit codes: `0` success/help/version, `2` usage errors, `1`
+runtime/terminal errors.
 
 ## Navigation and file keys
 
@@ -115,24 +147,34 @@ Supported options include:
 
 ## Shell integration
 
-Use `--cwd-file <path>` so kuro writes its final working directory on exit, then `cd` to it in your shell.
+Source the wrapper for your shell from `contrib/` to make `kuro` change the shell's
+working directory on exit (using `--cwd-file` with safe temp files and cleanup), and to
+install completions:
 
-### bash / zsh
+- bash: `source /path/to/contrib/kuro.bash`
+- zsh: `source /path/to/contrib/kuro.zsh`
+- fish: `source /path/to/contrib/kuro.fish`
+
+For scripts, `--print-cwd` and `--print-selection` print results to stdout after the
+TUI restores, and `--select <path>` preselects an entry on startup:
+
+```bash
+kuro --print-selection --select src/main.rs "$PWD"
+selected="$(kuro --print-selection)"
+```
+
+### Minimal wrapper
 
 ```bash
 kuro() {
-  local tmp; tmp=$(mktemp)
+  local tmp rc dir
+  tmp=$(mktemp "${TMPDIR:-/tmp}/kuro-cwd.XXXXXX") || return 1
   command kuro --cwd-file "$tmp" "$@"
-  cd "$(cat "$tmp")" && rm -f "$tmp"
+  rc=$?
+  if [ -s "$tmp" ]; then
+    dir=$(cat -- "$tmp") && [ -d "$dir" ] && builtin cd -- "$dir"
+  fi
+  rm -f -- "$tmp"
+  return "$rc"
 }
-```
-
-### fish
-
-```fish
-function kuro
-    set -l tmp (mktemp)
-    command kuro --cwd-file $tmp $argv
-    cd (cat $tmp); rm -f $tmp
-end
 ```

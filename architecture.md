@@ -34,8 +34,12 @@ happens inside the terminal:
 - Configuration: TOML config, themes with truecolor/256/16 fallbacks, remappable
   keybindings, generated help, handler registry (internal viewers or configured
   terminal commands).
-- Shell integration: `--cwd-file`, selection printing modes, caret/select start path,
-  bash/zsh/fish wrappers, completions.
+- Extensibility: stable `Previewer` trait with cancellation, external-command
+  previewers (text/image, timeout, output cap), config-defined custom actions bound to
+  keys, and optional PATH-detected terminal media/image/PDF external openers.
+- Shell integration: `--help`/`--version`/`--select`/`--print-cwd`/`--print-selection`,
+  `--cwd-file`, multiple start paths as tabs, contrib bash/zsh/fish wrappers and
+  completions.
 - Robust terminal lifecycle: panic/signal restore, editor/terminal-command suspend and
   restore, no DSR-based clears, bounded capability probing, tmux/screen fallbacks.
 
@@ -62,8 +66,8 @@ happens inside the terminal:
   guards mandatory)
 - **PDF:** embedded renderer spike, or optional terminal-safe CLI (`pdftoppm`/
   `pdftotext`) with metadata/text fallback; no GUI viewers
-- **CLI:** minimal `std::env::args` parser or `clap` only if arguments grow; follow
-  dependency policy
+- **CLI:** std-only parser (`--help`, `--version`, `--select`, `--cwd-file`,
+  `--print-cwd`, `--print-selection`, `--config`, `--write-config`); no new dependency
 
 ## Concurrency & State Model
 
@@ -122,6 +126,7 @@ src/
 │   ├── mod.rs              # Previewer trait, registry, PreviewContent
 │   ├── worker.rs           # Generation cancellation, bounded channels, LRU caches
 │   ├── text.rs             # Text/encoding/highlight (64 KB cap, 8 KB sniff)
+│   ├── external.rs         # Configured external-command previewers
 │   ├── image.rs            # Image decode/resize, GIF frames, EXIF metadata
 │   ├── hex.rs              # Hex/binary paged reads and bounded byte search
 │   ├── archive.rs          # Archive listing/preview/extract with guards

@@ -413,7 +413,13 @@ fn worker_loop(
                         Some(cached) => cached.clone(),
                         None => {
                             let ctx = PreviewContext { image_size };
-                            let content = registry.preview_with_context(&entry, &ctx);
+                            let cancelled = || {
+                                stop.load(Ordering::SeqCst)
+                                    || generation != current_generation.load(Ordering::SeqCst)
+                                    || cache_epoch.load(Ordering::SeqCst) != epoch
+                            };
+                            let content =
+                                registry.preview_with_context_cancellable(&entry, &ctx, &cancelled);
                             // Drop the in-flight result if a newer request
                             // arrived or the cache was invalidated.
                             if generation != current_generation.load(Ordering::SeqCst)

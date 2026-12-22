@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -12,6 +13,7 @@ use serde::Deserialize;
 
 use crate::fs::{FileEntry, SortConfig, SortKey};
 use crate::open::FileKind;
+use crate::preview::external::{ExternalOutput, ExternalPreviewerSpec};
 use crate::ui::theme::{self, ColorDepth, Theme};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -35,7 +37,10 @@ pub struct Config {
     pub delete: DeleteSettings,
     pub theme: ThemeSettings,
     pub keybindings: BTreeMap<String, StringList>,
+    pub actions: Vec<ActionConfig>,
+    pub previewers: Vec<ExternalPreviewerConfig>,
     pub handlers: Vec<HandlerConfig>,
+    pub external: ExternalSettings,
 }
 
 impl Default for Config {
@@ -52,7 +57,10 @@ impl Default for Config {
             delete: DeleteSettings::default(),
             theme: ThemeSettings::default(),
             keybindings: BTreeMap::new(),
+            actions: Vec::new(),
+            previewers: Vec::new(),
             handlers: Vec::new(),
+            external: ExternalSettings::default(),
         }
     }
 }
@@ -164,6 +172,68 @@ impl StringList {
     }
 }
 
+/// One configured custom action bound to a key or `[keybindings]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionConfig {
+    pub name: String,
+    pub description: Option<String>,
+    /// Optional default chords; `[keybindings] <name> = ...` overrides them.
+    pub keys: Option<StringList>,
+    pub command: StringList,
+    pub shell: Option<bool>,
+}
+
+/// One configured external-command previewer rule.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPreviewerConfig {
+    pub kind: Option<String>,
+    pub extension: Option<StringList>,
+    pub mime: Option<StringList>,
+    pub glob: Option<StringList>,
+    pub command: StringList,
+    pub shell: Option<bool>,
+    /// `text` (default) or `image`.
+    pub output: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub max_bytes: Option<usize>,
+}
+
+/// Optional terminal-safe external commands for media/image/PDF opening.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExternalSettings {
+    pub media: Option<ExternalCommandConfig>,
+    pub image: Option<ExternalCommandConfig>,
+    pub pdf: Option<ExternalCommandConfig>,
+}
+
+/// A configured external command template.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalCommandConfig {
+    pub command: StringList,
+    pub shell: Option<bool>,
+}
+
+/// Validated custom action command and metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledAction {
+    pub name: String,
+    pub description: String,
+    pub keys: Option<StringList>,
+    pub command: CommandSpec,
+}
+
+/// Compiled optional external openers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExternalHandlers {
+    pub media: Option<CommandSpec>,
+    pub image: Option<CommandSpec>,
+    pub pdf: Option<CommandSpec>,
+}
+
 /// One configured handler rule. All specified match fields must match;
 /// rules are evaluated in file order and the first match wins.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -252,6 +322,8 @@ impl Config {
         self.sort_config()?;
         self.theme()?;
         self.keymap()?;
+        self.external_previewers()?;
+        self.external_handlers()?;
         self.handlers()?;
         Ok(())
     }
@@ -270,13 +342,187 @@ impl Config {
         theme::built_in(&self.theme.name, depth, &self.theme.colors)
     }
 
+    pub fn compiled_actions(&self) -> Result<Vec<CompiledAction>, String> {
+        let mut compiled = Vec::with_capacity(self.actions.len());
+        for (index, action) in self.actions.iter().enumerate() {
+            compiled.push(
+                compile_action(action)
+                    .map_err(|err| format!("actions[{index}] ({}): {err}", action.name.trim()))?,
+            );
+        }
+        for (index, action) in compiled.iter().enumerate() {
+            if compiled[..index]
+                .iter()
+                .any(|other| other.name == action.name)
+            {
+                return Err(format!(
+                    "actions[{index}]: duplicate action name '{}'",
+                    action.name
+                ));
+            }
+        }
+        Ok(compiled)
+    }
+
     pub fn keymap(&self) -> Result<KeyMap, String> {
-        KeyMap::from_config(&self.keybindings)
+        let actions = self.compiled_actions()?;
+        KeyMap::from_config_with_actions(&self.keybindings, &actions)
+    }
+
+    pub fn external_previewers(&self) -> Result<Vec<ExternalPreviewerSpec>, String> {
+        self.previewers
+            .iter()
+            .enumerate()
+            .map(|(index, config)| {
+                compile_external_previewer(config)
+                    .map_err(|err| format!("previewers[{index}]: {err}"))
+            })
+            .collect()
+    }
+
+    pub fn external_handlers(&self) -> Result<ExternalHandlers, String> {
+        let compile = |slot: &Option<ExternalCommandConfig>, name: &str| match slot {
+            Some(config) => compile_command(&config.command, config.shell, name)
+                .map(Some)
+                .map_err(|err| format!("external.{name}: {err}")),
+            None => Ok(None),
+        };
+        Ok(ExternalHandlers {
+            media: compile(&self.external.media, "media")?,
+            image: compile(&self.external.image, "image")?,
+            pdf: compile(&self.external.pdf, "pdf")?,
+        })
     }
 
     pub fn handlers(&self) -> Result<HandlerRegistry, String> {
         HandlerRegistry::from_config(&self.handlers)
     }
+}
+
+fn compile_action(action: &ActionConfig) -> Result<CompiledAction, String> {
+    let name = normalize_action_name(&action.name)?;
+    if ActionId::parse(&name).is_ok() {
+        return Err(format!("name '{name}' is reserved by a built-in action"));
+    }
+    let description = action
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .unwrap_or("custom action")
+        .to_string();
+    if let Some(keys) = &action.keys {
+        if keys.items().is_empty() || keys.items().iter().all(|key| key.trim().is_empty()) {
+            return Err("keys must not be empty".to_string());
+        }
+        for key in keys.items() {
+            KeyChord::parse(key)?;
+        }
+    }
+    let command = compile_command(&action.command, action.shell, "command")?;
+    Ok(CompiledAction {
+        name,
+        description,
+        keys: action.keys.clone(),
+        command,
+    })
+}
+
+fn normalize_action_name(value: &str) -> Result<String, String> {
+    let name = value.trim().to_ascii_lowercase().replace('-', "_");
+    if name.is_empty() {
+        return Err("action name must not be empty".to_string());
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return Err(format!(
+            "invalid action name '{value}' (use letters, digits, '_' or '-')"
+        ));
+    }
+    Ok(name)
+}
+
+fn compile_external_previewer(
+    config: &ExternalPreviewerConfig,
+) -> Result<ExternalPreviewerSpec, String> {
+    let matchers = parse_matchers(
+        &config.kind,
+        &config.extension,
+        &config.mime,
+        &config.glob,
+        true,
+    )?;
+    let output = match &config.output {
+        Some(value) => ExternalOutput::parse(value)?,
+        None => ExternalOutput::Text,
+    };
+    let timeout_ms = config.timeout_ms.unwrap_or(2000);
+    if !(50..=30_000).contains(&timeout_ms) {
+        return Err(format!(
+            "timeout_ms = {timeout_ms} is out of range (expected 50–30000)"
+        ));
+    }
+    let default_max = match output {
+        ExternalOutput::Text => 64 * 1024,
+        ExternalOutput::Image => 4 * 1024 * 1024,
+    };
+    let max_bytes = config.max_bytes.unwrap_or(default_max);
+    if !(1..=16 * 1024 * 1024).contains(&max_bytes) {
+        return Err(format!(
+            "max_bytes = {max_bytes} is out of range (expected 1–{})",
+            16 * 1024 * 1024
+        ));
+    }
+    let command = compile_command(&config.command, config.shell, "command")?;
+    Ok(ExternalPreviewerSpec {
+        kind: matchers.kind,
+        extensions: matchers.extensions,
+        mimes: matchers.mimes,
+        globs: matchers.globs,
+        command,
+        output,
+        timeout_ms,
+        max_bytes,
+    })
+}
+
+fn compile_command(
+    command: &StringList,
+    shell: Option<bool>,
+    label: &str,
+) -> Result<CommandSpec, String> {
+    let spec = match command {
+        StringList::Many(argv) => {
+            if shell == Some(true) {
+                return Err(
+                    "shell = true requires a command string; use argv with shell = false"
+                        .to_string(),
+                );
+            }
+            if argv.is_empty() || argv.first().is_some_and(|arg| arg.trim().is_empty()) {
+                return Err(format!("{label} argv must not be empty"));
+            }
+            CommandSpec::Argv(argv.clone())
+        }
+        StringList::One(line) => {
+            if shell != Some(true) {
+                return Err(
+                    "command string requires shell = true; prefer an argv array without a shell"
+                        .to_string(),
+                );
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{label} string must not be empty"));
+            }
+            CommandSpec::Shell(trimmed.to_string())
+        }
+    };
+    let (program, args) = spec.program_and_args();
+    validate_terminal_command(&program, &args)?;
+    Ok(spec)
 }
 
 fn parse_sort_key(value: &str) -> Result<SortKey, String> {
@@ -365,6 +611,27 @@ depth = "auto"      # auto | truecolor | 256 | 16
 # [[handlers]]
 # extension = "mp3"
 # command = ["mpv", "--vo=tct", "{{path}}"]
+
+# Custom actions: bind a command template to keys and/or `[keybindings]`.
+# [[actions]]
+# name = "git-status"
+# description = "git status in current directory"
+# keys = ["F2"]
+# command = ["git", "-C", "{{dir}}", "status"]
+
+# External-command previewers: output = "text" (default) or "image".
+# [[previewers]]
+# extension = "org"
+# command = ["head", "-n", "40", "{{path}}"]
+# output = "text"
+# timeout_ms = 2000
+# max_bytes = 65536
+
+# Optional terminal-safe external openers (ignored when not found in PATH):
+# [external.media]
+# command = ["mpv", "--vo=tct", "{{path}}"]
+# [external.pdf]
+# command = ["chafa", "{{path}}"]
 "##
     )
 }
@@ -593,6 +860,8 @@ pub enum ActionId {
     ToggleMouse,
     PreviewScrollDown,
     PreviewScrollUp,
+    /// Index into configured custom actions.
+    Custom(usize),
 }
 
 impl ActionId {
@@ -653,6 +922,7 @@ impl ActionId {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Custom(_) => "custom",
             Self::Quit => "quit",
             Self::Cancel => "cancel",
             Self::MoveDown => "move_down",
@@ -727,6 +997,7 @@ impl ActionId {
 
     pub fn description(self) -> &'static str {
         match self {
+            Self::Custom(_) => "custom action",
             Self::Quit => "quit",
             Self::Cancel => "cancel filter/marks/clipboard",
             Self::MoveDown => "move selection down",
@@ -782,6 +1053,7 @@ impl ActionId {
 
     fn default_keys(self) -> &'static [&'static str] {
         match self {
+            Self::Custom(_) => &[],
             Self::Quit => &["q", "Ctrl+c"],
             Self::Cancel => &["Esc"],
             Self::MoveDown => &["j", "Down"],
@@ -840,6 +1112,8 @@ impl ActionId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMap {
     bindings: Vec<(KeyChord, ActionId)>,
+    /// Custom action names and descriptions in config order.
+    custom_actions: Vec<(String, String)>,
 }
 
 impl Default for KeyMap {
@@ -850,6 +1124,13 @@ impl Default for KeyMap {
 
 impl KeyMap {
     pub fn from_config(overrides: &BTreeMap<String, StringList>) -> Result<Self, String> {
+        Self::from_config_with_actions(overrides, &[])
+    }
+
+    pub fn from_config_with_actions(
+        overrides: &BTreeMap<String, StringList>,
+        custom_actions: &[CompiledAction],
+    ) -> Result<Self, String> {
         let mut bindings: Vec<(KeyChord, ActionId)> = Vec::new();
         for action in ActionId::all() {
             for chord in action.default_keys() {
@@ -859,8 +1140,19 @@ impl KeyMap {
                 ));
             }
         }
+        for (index, action) in custom_actions.iter().enumerate() {
+            if let Some(keys) = &action.keys {
+                for chord in keys.items() {
+                    bindings.push((
+                        KeyChord::parse(chord)
+                            .map_err(|err| format!("actions[{index}].keys: {err}"))?,
+                        ActionId::Custom(index),
+                    ));
+                }
+            }
+        }
         for (name, value) in overrides {
-            let action = ActionId::parse(name)?;
+            let action = resolve_action_name(name, custom_actions)?;
             let chords = value.items();
             if chords.is_empty() {
                 return Err(format!("keybindings.{name} must list at least one key"));
@@ -872,6 +1164,19 @@ impl KeyMap {
                 bindings.push((chord, action));
             }
         }
+        let custom_meta: Vec<(String, String)> = custom_actions
+            .iter()
+            .map(|action| (action.name.clone(), action.description.clone()))
+            .collect();
+        let action_label = |action: ActionId| -> String {
+            match action {
+                ActionId::Custom(index) => custom_meta
+                    .get(index)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| "custom".to_string()),
+                other => other.name().to_string(),
+            }
+        };
         // Detect conflicting bindings across actions.
         for (index, (chord, action)) in bindings.iter().enumerate() {
             if let Some((_, other)) = bindings[..index]
@@ -881,8 +1186,8 @@ impl KeyMap {
             {
                 return Err(format!(
                     "keybinding conflict: '{chord}' is bound to both '{}' and '{}'",
-                    other.name(),
-                    action.name()
+                    action_label(*other),
+                    action_label(*action)
                 ));
             }
         }
@@ -893,7 +1198,10 @@ impl KeyMap {
                 deduped.push(binding);
             }
         }
-        Ok(Self { bindings: deduped })
+        Ok(Self {
+            bindings: deduped,
+            custom_actions: custom_meta,
+        })
     }
 
     /// Resolves a key event, trying an exact modifier match first and then
@@ -922,7 +1230,7 @@ impl KeyMap {
 
     /// Generates help rows from the currently active bindings.
     pub fn help_entries(&self) -> Vec<(String, String)> {
-        ActionId::all()
+        let mut entries: Vec<(String, String)> = ActionId::all()
             .iter()
             .filter_map(|action| {
                 let keys = self.keys_for(*action);
@@ -936,13 +1244,59 @@ impl KeyMap {
                     .join(", ");
                 Some((label, action.description().to_string()))
             })
-            .collect()
+            .collect();
+        for (index, (name, description)) in self.custom_actions.iter().enumerate() {
+            let keys = self.keys_for(ActionId::Custom(index));
+            if keys.is_empty() {
+                continue;
+            }
+            let label = keys
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            entries.push((label, format!("{name}: {description}")));
+        }
+        entries
     }
 }
 
-// ---------------------------------------------------------------------------
-// Handler registry
-// ---------------------------------------------------------------------------
+fn resolve_action_name(name: &str, custom_actions: &[CompiledAction]) -> Result<ActionId, String> {
+    if let Ok(action) = ActionId::parse(name) {
+        return Ok(action);
+    }
+    let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+    custom_actions
+        .iter()
+        .position(|action| action.name == normalized)
+        .map(ActionId::Custom)
+        .ok_or_else(|| format!("unknown keybinding action '{name}'"))
+}
+
+/// Returns true when the command's program can be found and executed from
+/// `PATH` (or as an explicit path). Commands with `shell = true` check the
+/// first word of the shell line.
+pub fn command_available(spec: &CommandSpec) -> bool {
+    let (program, _) = spec.program_and_args();
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        return is_executable_file(Path::new(&program));
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(&program))
+        .any(|candidate| is_executable_file(&candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
 
 /// Built-in terminal viewers selectable from config handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1038,8 +1392,8 @@ impl CommandSpec {
         }
     }
 
-    /// Command words used for GUI-opener validation.
-    fn program_and_args(&self) -> (String, Vec<String>) {
+    /// Command words used for GUI-opener validation and PATH detection.
+    pub fn program_and_args(&self) -> (String, Vec<String>) {
         match self {
             Self::Argv(argv) => (
                 argv.first().cloned().unwrap_or_default(),
@@ -1174,57 +1528,13 @@ impl HandlerRegistry {
 }
 
 fn parse_handler(handler: &HandlerConfig) -> Result<HandlerRule, String> {
-    let kind = match &handler.kind {
-        Some(value) => Some(parse_file_kind(value)?),
-        None => None,
-    };
-    let extensions = match &handler.extension {
-        Some(list) => {
-            let mut out = Vec::new();
-            for value in list.items() {
-                let trimmed = value.trim().trim_start_matches('.').to_ascii_lowercase();
-                if trimmed.is_empty() {
-                    return Err("extension matcher must not be empty".to_string());
-                }
-                out.push(trimmed);
-            }
-            out
-        }
-        None => Vec::new(),
-    };
-    let mimes = match &handler.mime {
-        Some(list) => {
-            let mut out = Vec::new();
-            for value in list.items() {
-                let trimmed = value.trim().to_ascii_lowercase();
-                if trimmed.is_empty() {
-                    return Err("mime matcher must not be empty".to_string());
-                }
-                out.push(trimmed);
-            }
-            out
-        }
-        None => Vec::new(),
-    };
-    let globs = match &handler.glob {
-        Some(list) => {
-            let mut out = Vec::new();
-            for value in list.items() {
-                let trimmed = value.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err("glob matcher must not be empty".to_string());
-                }
-                out.push(trimmed);
-            }
-            out
-        }
-        None => Vec::new(),
-    };
-    if kind.is_none() && extensions.is_empty() && mimes.is_empty() && globs.is_empty() {
-        return Err(
-            "handler needs at least one matcher (kind, extension, mime, or glob)".to_string(),
-        );
-    }
+    let matchers = parse_matchers(
+        &handler.kind,
+        &handler.extension,
+        &handler.mime,
+        &handler.glob,
+        true,
+    )?;
 
     let action = match (&handler.viewer, &handler.command) {
         (Some(_), Some(_)) => {
@@ -1240,51 +1550,79 @@ fn parse_handler(handler: &HandlerConfig) -> Result<HandlerRule, String> {
             HandlerAction::Internal(InternalViewer::parse(viewer)?)
         }
         (None, Some(command)) => {
-            let spec = match command {
-                StringList::Many(argv) => {
-                    if handler.shell == Some(true) {
-                        return Err(
-                            "shell = true requires a command string; use argv with shell = false"
-                                .to_string(),
-                        );
-                    }
-                    if argv.is_empty() || argv.first().is_some_and(|arg| arg.trim().is_empty()) {
-                        return Err("command argv must not be empty".to_string());
-                    }
-                    CommandSpec::Argv(argv.clone())
-                }
-                StringList::One(line) => {
-                    if handler.shell != Some(true) {
-                        return Err(
-                            "command string requires shell = true; prefer an argv array without a shell"
-                                .to_string(),
-                        );
-                    }
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        return Err("command string must not be empty".to_string());
-                    }
-                    CommandSpec::Shell(trimmed.to_string())
-                }
-            };
-            let (program, args) = spec.program_and_args();
-            if is_gui_opener(&program, &args) {
-                return Err(format!(
-                    "command '{program}' is a GUI opener; kuro is terminal-only"
-                ));
-            }
-            HandlerAction::Command(spec)
+            HandlerAction::Command(compile_command(command, handler.shell, "command")?)
         }
     };
 
-    Ok(HandlerRule {
-        matchers: HandlerMatchers {
-            kind,
-            extensions,
-            mimes,
-            globs,
-        },
-        action,
+    Ok(HandlerRule { matchers, action })
+}
+
+fn parse_matchers(
+    kind: &Option<String>,
+    extension: &Option<StringList>,
+    mime: &Option<StringList>,
+    glob: &Option<StringList>,
+    require_any: bool,
+) -> Result<HandlerMatchers, String> {
+    let kind = match kind {
+        Some(value) => Some(parse_file_kind(value)?),
+        None => None,
+    };
+    let extensions = match extension {
+        Some(list) => {
+            let mut out = Vec::new();
+            for value in list.items() {
+                let trimmed = value.trim().trim_start_matches('.').to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    return Err("extension matcher must not be empty".to_string());
+                }
+                out.push(trimmed);
+            }
+            out
+        }
+        None => Vec::new(),
+    };
+    let mimes = match mime {
+        Some(list) => {
+            let mut out = Vec::new();
+            for value in list.items() {
+                let trimmed = value.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    return Err("mime matcher must not be empty".to_string());
+                }
+                out.push(trimmed);
+            }
+            out
+        }
+        None => Vec::new(),
+    };
+    let globs = match glob {
+        Some(list) => {
+            let mut out = Vec::new();
+            for value in list.items() {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("glob matcher must not be empty".to_string());
+                }
+                out.push(trimmed);
+            }
+            out
+        }
+        None => Vec::new(),
+    };
+    if require_any
+        && kind.is_none()
+        && extensions.is_empty()
+        && mimes.is_empty()
+        && globs.is_empty()
+    {
+        return Err("needs at least one matcher (kind, extension, mime, or glob)".to_string());
+    }
+    Ok(HandlerMatchers {
+        kind,
+        extensions,
+        mimes,
+        globs,
     })
 }
 
@@ -1305,14 +1643,52 @@ fn parse_file_kind(value: &str) -> Result<FileKind, String> {
     }
 }
 
-fn is_gui_opener(program: &str, args: &[String]) -> bool {
+fn validate_terminal_command(program: &str, args: &[String]) -> Result<(), String> {
+    if is_gui_opener(program, args) {
+        return Err(format!(
+            "command '{program}' is a GUI opener; kuro is terminal-only"
+        ));
+    }
+    let base = command_basename(program);
+    if base == "mpv" && !has_terminal_mpv_vo(args) {
+        return Err(
+            "mpv requires a terminal video output such as --vo=tct (GUI output is not allowed)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn command_basename(program: &str) -> String {
     let base = Path::new(program)
         .file_name()
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_else(|| program.to_ascii_lowercase());
-    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn has_terminal_mpv_vo(args: &[String]) -> bool {
+    let terminal = ["tct", "kitty", "sixel", "caca", "aa"];
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--vo=") {
+            if terminal.contains(&value) {
+                return true;
+            }
+        } else if arg == "--vo"
+            && let Some(value) = iter.next()
+            && terminal.contains(&value.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_gui_opener(program: &str, args: &[String]) -> bool {
+    let base = command_basename(program);
     if matches!(
-        base,
+        base.as_str(),
         "xdg-open"
             | "open"
             | "gnome-open"
@@ -1330,8 +1706,23 @@ fn is_gui_opener(program: &str, args: &[String]) -> bool {
             | "chromium"
             | "chromium-browser"
             | "google-chrome"
+            | "brave"
+            | "vivaldi"
+            | "opera"
+            | "epiphany"
+            | "midori"
             | "gimp"
             | "eog"
+            | "feh"
+            | "display"
+            | "gwenview"
+            | "lximage-qt"
+            | "vlc"
+            | "totem"
+            | "celluloid"
+            | "smplayer"
+            | "parole"
+            | "mplayer"
     ) {
         return true;
     }
@@ -1341,7 +1732,7 @@ fn is_gui_opener(program: &str, args: &[String]) -> bool {
             .is_some_and(|arg| matches!(arg.as_str(), "open" | "launch"))
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0usize, 0usize);
@@ -1368,7 +1759,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     p == pattern.len()
 }
 
-fn glob_match_ci(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match_ci(pattern: &str, text: &str) -> bool {
     glob_match(&pattern.to_ascii_lowercase(), &text.to_ascii_lowercase())
 }
 
@@ -1638,5 +2029,189 @@ mod tests {
         fs::write(&path, b"x").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(entry(&path).mode, 0o644);
+    }
+    #[test]
+    fn custom_actions_validate_and_bind_keys() {
+        let config = Config::parse(
+            r#"
+            [[actions]]
+            name = "show-name"
+            description = "print selected name"
+            keys = ["F2", "z"]
+            command = ["echo", "{name}"]
+
+            [[actions]]
+            name = "extra"
+            command = "printf %s {path}"
+            shell = true
+
+            [keybindings]
+            extra = "F3"
+            "#,
+        )
+        .unwrap();
+        let actions = config.compiled_actions().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].name, "show_name");
+        let keymap = config.keymap().unwrap();
+        assert_eq!(
+            keymap.action_for(&KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+            Some(ActionId::Custom(0))
+        );
+        assert_eq!(
+            keymap.action_for(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
+            Some(ActionId::Custom(1))
+        );
+        let help = keymap.help_entries();
+        assert!(help.iter().any(|(keys, description)| {
+            keys.contains("F2") && description.contains("show_name")
+        }));
+        assert!(help.iter().any(|(keys, _)| keys.contains("F3")));
+
+        // Conflicting custom binding against a built-in key is rejected.
+        assert!(
+            Config::parse(
+                r#"
+                [[actions]]
+                name = "bad"
+                keys = "q"
+                command = ["echo", "x"]
+                "#
+            )
+            .is_err()
+        );
+        // Duplicate and reserved action names are rejected.
+        assert!(
+            Config::parse(
+                r#"
+                [[actions]]
+                name = "dup"
+                command = ["echo", "x"]
+                [[actions]]
+                name = "dup"
+                command = ["echo", "y"]
+                "#
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                r#"
+                [[actions]]
+                name = "quit"
+                command = ["echo", "x"]
+                "#
+            )
+            .is_err()
+        );
+        // GUI openers are rejected in custom actions too.
+        assert!(
+            Config::parse(
+                r#"
+                [[actions]]
+                name = "gui"
+                keys = "F4"
+                command = ["xdg-open", "{path}"]
+                "#
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                r#"
+                [[actions]]
+                name = "bad-name!"
+                keys = "F4"
+                command = ["echo", "x"]
+                "#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn external_previewers_and_handlers_validate_commands() {
+        let config = Config::parse(
+            r#"
+            [[previewers]]
+            extension = ["log", ".txt"]
+            glob = "*.log"
+            command = ["head", "-n", "5", "{path}"]
+            output = "text"
+            timeout_ms = 500
+            max_bytes = 256
+
+            [[previewers]]
+            kind = "image"
+            command = "cat {path}"
+            shell = true
+            output = "image"
+            timeout_ms = 3000
+            max_bytes = 100000
+
+            [external.media]
+            command = ["mpv", "--vo=tct", "{path}"]
+
+            [external.pdf]
+            command = ["chafa", "{path}"]
+            "#,
+        )
+        .unwrap();
+        let previewers = config.external_previewers().unwrap();
+        assert_eq!(previewers.len(), 2);
+        assert_eq!(previewers[0].extensions, vec!["log", "txt"]);
+        assert_eq!(previewers[0].timeout_ms, 500);
+        assert_eq!(previewers[0].max_bytes, 256);
+        assert_eq!(previewers[0].output, ExternalOutput::Text);
+        assert_eq!(previewers[1].output, ExternalOutput::Image);
+        assert!(previewers[1].kind == Some(FileKind::Image));
+        let external = config.external_handlers().unwrap();
+        assert!(matches!(external.media, Some(CommandSpec::Argv(_))));
+        assert!(matches!(external.pdf, Some(CommandSpec::Argv(_))));
+        assert!(external.image.is_none());
+
+        for bad in [
+            "[[previewers]]\nextension = \"txt\"\ncommand = [\"cat\", \"{path}\"]\noutput = \"video\"",
+            "[[previewers]]\nextension = \"txt\"\ncommand = [\"cat\", \"{path}\"]\ntimeout_ms = 10",
+            "[[previewers]]\nextension = \"txt\"\ncommand = [\"cat\", \"{path}\"]\nmax_bytes = 0",
+            "[[previewers]]\ncommand = [\"cat\", \"{path}\"]",
+            "[[previewers]]\nextension = \"txt\"\ncommand = [\"xdg-open\", \"{path}\"]",
+            "[[previewers]]\nextension = \"txt\"\ncommand = [\"mpv\", \"{path}\"]",
+            "[external.media]\ncommand = [\"mpv\", \"{path}\"]",
+            "[external.media]\ncommand = [\"vlc\", \"{path}\"]",
+            "[external.pdf]\ncommand = \"chafa {path}\"",
+        ] {
+            assert!(
+                Config::parse(bad).is_err(),
+                "expected validation failure for {bad}"
+            );
+        }
+        assert!(
+            Config::parse("[external.media]\ncommand = [\"mpv\", \"--vo\", \"tct\", \"{path}\"]")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn command_availability_checks_path_and_executable_bits() {
+        let tmp = TempDir::new().unwrap();
+        let tool = tmp.path().join("mytool");
+        fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(command_available(&CommandSpec::Argv(vec![
+            tool.to_string_lossy().into_owned()
+        ])));
+        assert!(!command_available(&CommandSpec::Argv(vec![
+            "kuro-definitely-missing-tool".to_string()
+        ])));
+        let not_executable = tmp.path().join("plain");
+        fs::write(&not_executable, b"x").unwrap();
+        fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!command_available(&CommandSpec::Argv(vec![
+            not_executable.to_string_lossy().into_owned()
+        ])));
+        assert!(command_available(&CommandSpec::Argv(vec![
+            "/bin/sh".to_string()
+        ])));
     }
 }

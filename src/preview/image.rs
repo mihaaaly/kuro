@@ -318,6 +318,25 @@ impl ImagePreviewer {
         Some(info)
     }
 
+    /// Encodes an already-decoded image as a pane preview (used by
+    /// external-command image previewers).
+    pub fn preview_dynamic_with_context(
+        &self,
+        label: &Path,
+        image: DynamicImage,
+        ctx: &PreviewContext,
+    ) -> PreviewContent {
+        let area = if ctx.image_size.width == 0 || ctx.image_size.height == 0 {
+            DEFAULT_IMAGE_SIZE
+        } else {
+            ctx.image_size
+        };
+        match encode_preview(&self.picker, label.to_path_buf(), image, area) {
+            Ok(preview) => PreviewContent::Image(preview),
+            Err(err) => PreviewContent::Error(format!("{}: {err}", label.display())),
+        }
+    }
+
     /// Renders a fullscreen viewer frame on the worker thread.
     pub fn render_viewer(
         &self,

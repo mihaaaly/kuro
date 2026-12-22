@@ -8,7 +8,7 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–10):**
+**Completed (Milestones 1–11):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
@@ -62,6 +62,14 @@ inside the TUI's terminal.
   `FileKind`/extension/MIME/glob to internal viewers or terminal command templates
   (`{path}`, `{dir}`, `{name}`, `{selected}`, argv or explicit shell) with GUI-opener
   rejection.
+- Extensibility & shell integration: stabilized `Previewer` trait with cooperative
+  cancellation; configured external-command previewers with text/image output, bounds,
+  timeout and cancellation; config-defined custom actions with keybindings and
+  placeholder expansion run under managed TUI suspension; CLI `--help`/`--version`/
+  `--select`/`--print-cwd`/`--print-selection`, multiple start tabs, and sensible exit
+  codes; optional PATH-detected terminal media/image/PDF external handlers with GUI
+  rejection; bash/zsh/fish wrappers and completion scripts in `contrib/`; documented
+  cd workflow.
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.

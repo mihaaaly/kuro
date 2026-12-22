@@ -11,7 +11,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::{Rect, Size};
 
 use crate::config::{
-    ActionId, CommandSpec, Config, HandlerAction, HandlerRegistry, InternalViewer, KeyMap,
+    ActionId, CommandSpec, CompiledAction, Config, ExternalHandlers, HandlerAction,
+    HandlerRegistry, InternalViewer, KeyMap,
 };
 use crate::fs::dir::{DirResult, DirectoryWorker};
 use crate::fs::op_worker::{ConflictChoice, JournalOp, OpEvent, OpKind, OpResult, OperationWorker};
@@ -111,6 +112,8 @@ pub struct TabState {
     pub filter: Option<String>,
     pub filter_input: Option<String>,
     pub marks: HashSet<PathBuf>,
+    /// Selection to apply the first time this tab loads its directory.
+    startup_select: Option<String>,
     range: Option<RangeSelect>,
 }
 
@@ -135,6 +138,7 @@ impl TabState {
             filter: None,
             filter_input: None,
             marks: HashSet::new(),
+            startup_select: None,
             range: None,
         }
     }
@@ -241,7 +245,9 @@ pub struct AppState {
     pub mouse_enabled: bool,
     pub config: Config,
     pub keymap: KeyMap,
+    pub custom_actions: Vec<CompiledAction>,
     pub handlers: HandlerRegistry,
+    pub external_handlers: ExternalHandlers,
     pub theme: Theme,
     pub show_parent_pane: bool,
     pub show_preview_pane: bool,
@@ -305,23 +311,41 @@ impl AppState {
 
     /// Creates state rooted at `start` applying the supplied configuration.
     pub fn new_with_config(start: &Path, config: Config) -> Self {
+        Self::new_with_targets(&[(start.to_path_buf(), None)], config)
+    }
+
+    /// Creates state from one or more startup targets. The first target is
+    /// loaded into the active tab; additional targets open in their own tabs
+    /// (loaded when first shown).
+    pub fn new_with_targets(targets: &[(PathBuf, Option<String>)], config: Config) -> Self {
+        let default_start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (start, start_select) = targets.first().cloned().unwrap_or((default_start, None));
         let dir_worker = DirectoryWorker::spawn_with_follow_symlinks(config.follow_symlinks);
         let search_worker = SearchWorker::spawn();
         let op_worker = OperationWorker::spawn();
         let hidden = config.hidden_files;
         let tab_count = config.layout.tabs.clamp(1, 8);
-        let tabs: Vec<TabState> = (0..tab_count)
-            .map(|index| TabState::new(index as u64 + 1, start, hidden))
+        let mut tabs: Vec<TabState> = (0..tab_count)
+            .map(|index| TabState::new(index as u64 + 1, &start, hidden))
             .collect();
+        for (dir, select) in targets.iter().skip(1) {
+            let id = tabs.len() as u64 + 1;
+            let mut tab = TabState::new(id, dir, hidden);
+            tab.startup_select = select.clone();
+            tabs.push(tab);
+        }
         let sort = config.sort_config().unwrap_or_default();
-        let keymap = config.keymap().unwrap_or_default();
+        let custom_actions = config.compiled_actions().unwrap_or_default();
+        let keymap = KeyMap::from_config_with_actions(&config.keybindings, &custom_actions)
+            .unwrap_or_default();
         let handlers = config.handlers().unwrap_or_default();
+        let external_handlers = config.external_handlers().unwrap_or_default();
         let theme = config.theme().unwrap_or_default();
         let mouse_enabled = config.mouse.unwrap_or_else(|| env_flag("KURO_MOUSE"));
         let show_parent_pane = config.layout.parent;
         let show_preview_pane = config.layout.preview;
         let preview_text_cap = config.preview.text_max_bytes;
-        let next_tab_id = tab_count as u64 + 1;
+        let next_tab_id = tabs.len() as u64 + 1;
         let mut app = Self {
             tabs,
             active_tab: 0,
@@ -333,7 +357,9 @@ impl AppState {
             mouse_enabled,
             config,
             keymap,
+            custom_actions,
             handlers,
+            external_handlers,
             theme,
             show_parent_pane,
             show_preview_pane,
@@ -362,7 +388,7 @@ impl AppState {
             next_tab_id,
             last_click: None,
         };
-        let generation = app.request_directory(start.to_path_buf(), hidden, None, 0, hidden);
+        let generation = app.request_directory(start, hidden, start_select, 0, hidden);
         app.startup_generation = Some(generation);
         app
     }
@@ -1140,11 +1166,12 @@ impl AppState {
 
     fn refresh_active_tab(&mut self) {
         let (cwd, show_hidden, selected_name, selected) = {
-            let tab = self.tab();
+            let tab = self.tab_mut();
+            let startup_select = tab.startup_select.take();
             (
                 tab.cwd.clone(),
                 tab.show_hidden,
-                tab.selected().map(|entry| entry.name.clone()),
+                startup_select.or_else(|| tab.selected().map(|entry| entry.name.clone())),
                 tab.selected,
             )
         };
@@ -1502,8 +1529,24 @@ impl AppState {
             }
             ActionId::PreviewScrollDown => self.scroll_preview(true),
             ActionId::PreviewScrollUp => self.scroll_preview(false),
+            ActionId::Custom(index) => return self.run_custom_action(index),
         }
         Action::Continue
+    }
+
+    fn run_custom_action(&mut self, index: usize) -> Action {
+        let Some(action) = self.custom_actions.get(index).cloned() else {
+            self.tab_mut().status_error = Some(format!("Unknown custom action #{index}"));
+            return Action::Continue;
+        };
+        let cwd = self.tab().cwd.clone();
+        let entry = self
+            .selected_entry()
+            .map(|entry| entry.path.clone())
+            .unwrap_or_else(|| cwd.clone());
+        let selected = self.marked_or_selected_paths();
+        let expanded = action.command.expand(&entry, &selected, &cwd);
+        Action::RunCommand(expanded)
     }
 
     /// Handles mouse input (only delivered when mouse capture is enabled).
@@ -1606,6 +1649,21 @@ impl AppState {
             && let Some(handler) = self.handlers.resolve(entry, kind, mime.as_deref()).cloned()
         {
             return self.run_handler(entry, kind, handler);
+        }
+        if !entry.is_special {
+            let external = match kind {
+                FileKind::Audio | FileKind::Video => self.external_handlers.media.as_ref(),
+                FileKind::Image => self.external_handlers.image.as_ref(),
+                FileKind::Pdf => self.external_handlers.pdf.as_ref(),
+                _ => None,
+            };
+            if let Some(spec) = external
+                && crate::config::command_available(spec)
+            {
+                let selected = self.marked_or_selected_paths();
+                let cwd = self.tab().cwd.clone();
+                return Action::RunCommand(spec.expand(&entry.path, &selected, &cwd));
+            }
         }
         match kind {
             FileKind::Dir => {
@@ -5185,5 +5243,150 @@ mod tests {
         settle(&mut app);
         assert!(app.status_error.is_none());
         assert_eq!(app.config_error.as_deref(), Some("config: invalid theme"));
+    }
+    #[test]
+    fn startup_targets_preselect_first_entry_and_extra_tabs() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("b.txt"), b"b").unwrap();
+        let normalized = crate::fs::normalize_path(root);
+        let targets = vec![
+            (root.to_path_buf(), Some("b.txt".to_string())),
+            (root.to_path_buf(), Some("a.txt".to_string())),
+        ];
+        let mut app = AppState::new_with_targets(&targets, Config::default());
+        settle(&mut app);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.selected_entry().unwrap().name, "b.txt");
+        assert_eq!(app.cwd, normalized);
+
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), Action::Continue);
+        settle(&mut app);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.selected_entry().unwrap().name, "a.txt");
+    }
+
+    #[test]
+    fn custom_actions_run_expanded_commands_from_keybindings() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("b.txt"), b"b").unwrap();
+        let config = Config::parse(
+            r#"
+            [[actions]]
+            name = "show"
+            description = "echo details"
+            keys = ["F2"]
+            command = ["echo", "{name}", "{dir}", "{selected}"]
+            "#,
+        )
+        .unwrap();
+        let mut app = settled_app_with_config(root, config);
+        let normalized = crate::fs::normalize_path(root);
+        let a_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "a.txt")
+            .unwrap();
+        app.selected = a_index;
+        app.preview_target = None;
+        assert_eq!(
+            app.handle_key(key(KeyCode::F(2))),
+            Action::RunCommand(CommandSpec::Argv(vec![
+                "echo".to_string(),
+                "a.txt".to_string(),
+                normalized.to_string_lossy().into_owned(),
+                normalized.join("a.txt").to_string_lossy().into_owned(),
+            ]))
+        );
+
+        // Marks feed the {selected} placeholder.
+        app.tab_mut().marks.insert(normalized.join("b.txt"));
+        let expected_selected = normalized.join("b.txt").to_string_lossy().into_owned();
+        assert_eq!(
+            app.handle_key(key(KeyCode::F(2))),
+            Action::RunCommand(CommandSpec::Argv(vec![
+                "echo".to_string(),
+                "a.txt".to_string(),
+                normalized.to_string_lossy().into_owned(),
+                expected_selected,
+            ]))
+        );
+    }
+
+    #[test]
+    fn external_media_and_pdf_handlers_use_path_and_fall_back_when_missing() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("song.mp3"), b"not really audio").unwrap();
+        fs::write(root.join("doc.pdf"), b"%PDF-1.4").unwrap();
+        let config = Config::parse(
+            r#"
+            [external.media]
+            command = ["sh", "-c", "exit 0", "{path}"]
+
+            [external.pdf]
+            command = ["sh", "-c", "exit 0", "{path}"]
+            "#,
+        )
+        .unwrap();
+        let mut app = settled_app_with_config(root, config);
+        let song_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "song.mp3")
+            .unwrap();
+        app.selected = song_index;
+        app.preview_target = None;
+        let song_path = crate::fs::normalize_path(root).join("song.mp3");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::RunCommand(CommandSpec::Argv(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 0".to_string(),
+                song_path.to_string_lossy().into_owned(),
+            ]))
+        );
+
+        app.preview_target = None;
+        let pdf_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "doc.pdf")
+            .unwrap();
+        app.selected = pdf_index;
+        let pdf_path = crate::fs::normalize_path(root).join("doc.pdf");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::RunCommand(CommandSpec::Argv(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 0".to_string(),
+                pdf_path.to_string_lossy().into_owned(),
+            ]))
+        );
+
+        // A configured tool that is not on PATH falls back to built-ins.
+        let fallback = Config::parse(
+            r#"
+            [external.media]
+            command = ["kuro-no-such-tool-xyz", "{path}"]
+            "#,
+        )
+        .unwrap();
+        let mut app = settled_app_with_config(root, fallback);
+        let song_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "song.mp3")
+            .unwrap();
+        app.selected = song_index;
+        app.preview_target = None;
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        assert!(matches!(app.modal, Some(ModalState::Metadata { .. })));
     }
 }
