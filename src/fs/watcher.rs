@@ -304,8 +304,10 @@ mod tests {
         let watcher = FsWatcher::spawn();
         let updates = watcher.updates().clone();
         watcher.set_roots_sync(tmp.path(), None);
-        // Drain any backend startup/historical event (e.g. FSEvents on macOS).
-        let _ = updates.recv_timeout(Duration::from_millis(150));
+        // Drain any backend startup/historical events (e.g. FSEvents on macOS)
+        // until the channel has been quiet for a full debounce interval.
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < drain_deadline && updates.recv_timeout(DEBOUNCE_DELAY * 2).is_ok() {}
 
         // Reading the directory and file (as previews do) must not refresh.
         let _ = fs::read_dir(tmp.path()).unwrap().count();

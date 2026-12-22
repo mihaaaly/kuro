@@ -1014,6 +1014,12 @@ mod tests {
         use std::os::unix::fs::FileExt;
 
         let tmp = TempDir::new().unwrap();
+        let newline = tmp.path().join("bad-name\nline.txt");
+        fs::write(&newline, b"data").unwrap();
+        let copied_newline = tmp.path().join("copy-newline.bin");
+        copy(&newline, &copied_newline).unwrap();
+        assert_eq!(fs::read(&copied_newline).unwrap(), b"data");
+
         #[cfg(not(target_os = "macos"))]
         {
             use std::ffi::OsStr;

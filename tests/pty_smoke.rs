@@ -78,9 +78,9 @@ fn pty_smoke_launch_navigate_and_print_cwd() {
     );
 
     session.send_key("Enter");
-    // Waiting for the status bar count `1/1` distinguishes entering `alpha/`
-    // (one entry) from the root listing where the preview pane already shows
-    // `nested.txt` and a `Preview 1-1/1` title.
+    // Entering `alpha/` updates the status bar path to end in `/alpha`; the
+    // root listing only shows `alpha/` as an entry, so this distinguishes the
+    // navigated directory even when the header path is truncated.
     let screen = session.wait_for(TIMEOUT, |screen, _| {
         screen.contains("nested.txt") && screen.lines().any(|line| line.contains("/alpha"))
     });
