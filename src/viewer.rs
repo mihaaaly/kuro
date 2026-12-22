@@ -4,21 +4,29 @@
 //! top and are popped with `Esc`/`q`, keeping event routing centralized in
 //! [`crate::app::AppState`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ratatui::layout::Size;
 use ratatui::text::Line;
 
 use crate::fs::search::SearchMatch;
+use crate::preview::PreviewContent;
+use crate::preview::archive::{ArchiveEntry, ArchiveListing};
+use crate::preview::hex::{HEX_BYTES_PER_ROW, HexPage, parse_hex_query};
 use crate::preview::image::{
     MAX_VIEW_SCALE, MIN_VIEW_SCALE, ViewerImage, ViewerRenderParams, ZoomMode,
 };
+use crate::preview::pdf::PdfPageContent;
 
 /// A screen in the app's view stack.
 pub enum View {
     Browse,
     ImageViewer(ImageViewerState),
     Pager(PagerState),
+    HexViewer(HexViewerState),
+    ArchiveViewer(ArchiveViewerState),
+    PdfViewer(PdfViewerState),
     Search(SearchPanelState),
     Help,
 }
@@ -81,6 +89,10 @@ pub struct ImageViewerState {
     pub rotation: u8,
     pub zoom: ZoomMode,
     pub pan: (i32, i32),
+    /// Zero-based animated GIF frame shown in the viewer.
+    pub frame: usize,
+    pub frame_count: usize,
+    pub show_metadata: bool,
     pub image: Option<ViewerImage>,
     pub loading: bool,
     pub error: Option<String>,
@@ -99,6 +111,9 @@ impl ImageViewerState {
             rotation: 0,
             zoom: ZoomMode::Fit,
             pan: (0, 0),
+            frame: 0,
+            frame_count: 1,
+            show_metadata: false,
             image: None,
             loading: true,
             error: None,
@@ -117,6 +132,7 @@ impl ImageViewerState {
             rotation: self.rotation,
             zoom: self.zoom,
             pan: self.pan,
+            frame: self.frame,
         }
     }
 
@@ -200,9 +216,40 @@ impl ImageViewerState {
         self.rotation = 0;
         self.zoom = ZoomMode::Fit;
         self.pan = (0, 0);
+        self.frame = 0;
+        self.frame_count = 1;
+        self.show_metadata = false;
         self.image = None;
         self.error = None;
         self.loading = true;
+    }
+
+    pub fn next_frame(&mut self) -> bool {
+        if self.frame_count <= 1 {
+            return false;
+        }
+        self.frame = (self.frame + 1) % self.frame_count;
+        self.image = None;
+        self.loading = true;
+        true
+    }
+
+    pub fn previous_frame(&mut self) -> bool {
+        if self.frame_count <= 1 {
+            return false;
+        }
+        self.frame = if self.frame == 0 {
+            self.frame_count - 1
+        } else {
+            self.frame - 1
+        };
+        self.image = None;
+        self.loading = true;
+        true
+    }
+
+    pub fn toggle_metadata(&mut self) {
+        self.show_metadata = !self.show_metadata;
     }
 
     /// Pans the image by one step in the given direction, in screen-pixel
@@ -223,6 +270,728 @@ impl ImageViewerState {
             self.pan.1.saturating_add(dy.saturating_mul(step_y)),
         );
         true
+    }
+}
+
+/// State of the fullscreen hex/binary viewer.
+pub struct HexViewerState {
+    pub path: PathBuf,
+    pub name: String,
+    pub file_size: u64,
+    /// Row-aligned byte offset of the loaded page.
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    /// Rows visible in the current viewport (also page load height).
+    pub rows: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Generation of the latest page/search request.
+    pub generation: u64,
+    pub search_input: Option<String>,
+    pub search: Option<HexSearchState>,
+    pub highlight: Option<u64>,
+}
+
+/// Active hex search metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexSearchState {
+    pub query: String,
+    pub needle: Vec<u8>,
+    pub searching: bool,
+    pub message: Option<String>,
+}
+
+impl HexViewerState {
+    pub fn new(path: PathBuf, name: String, rows: usize) -> Self {
+        Self {
+            path,
+            name,
+            file_size: 0,
+            offset: 0,
+            bytes: Vec::new(),
+            rows: rows.max(1),
+            loading: true,
+            error: None,
+            generation: 0,
+            search_input: None,
+            search: None,
+            highlight: None,
+        }
+    }
+
+    pub fn set_rows(&mut self, rows: usize) {
+        self.rows = rows.max(1);
+    }
+
+    fn max_offset(&self) -> u64 {
+        if self.file_size == 0 {
+            0
+        } else {
+            ((self.file_size - 1) / HEX_BYTES_PER_ROW as u64) * HEX_BYTES_PER_ROW as u64
+        }
+    }
+
+    fn set_offset(&mut self, offset: u64) -> bool {
+        let aligned = offset - (offset % HEX_BYTES_PER_ROW as u64);
+        let clamped = aligned.min(self.max_offset());
+        if clamped == self.offset {
+            return false;
+        }
+        self.offset = clamped;
+        self.loading = true;
+        self.error = None;
+        true
+    }
+
+    pub fn scroll_rows(&mut self, delta: isize) -> bool {
+        let step = delta * HEX_BYTES_PER_ROW as isize;
+        let next = if step >= 0 {
+            self.offset.saturating_add(step as u64)
+        } else {
+            self.offset.saturating_sub(step.unsigned_abs() as u64)
+        };
+        self.set_offset(next)
+    }
+
+    pub fn scroll_page(&mut self, down: bool) -> bool {
+        let step = (self.rows.saturating_sub(1)).max(1);
+        self.scroll_rows(if down {
+            step as isize
+        } else {
+            -(step as isize)
+        })
+    }
+
+    pub fn go_top(&mut self) -> bool {
+        self.set_offset(0)
+    }
+
+    pub fn go_bottom(&mut self) -> bool {
+        let last_offset = self.max_offset();
+        self.set_offset(last_offset)
+    }
+
+    pub fn apply_page(&mut self, page: HexPage) {
+        self.file_size = page.file_size;
+        self.offset = page.offset;
+        self.bytes = page.bytes;
+        self.loading = false;
+        self.error = None;
+    }
+
+    pub fn set_error(&mut self, message: String) {
+        self.loading = false;
+        self.error = Some(message);
+    }
+
+    pub fn start_search(&mut self) {
+        self.search_input = Some(String::new());
+    }
+
+    pub fn cancel_search_input(&mut self) {
+        self.search_input = None;
+    }
+
+    pub fn push_search_char(&mut self, ch: char) {
+        if let Some(input) = &mut self.search_input {
+            input.push(ch);
+        }
+    }
+
+    pub fn pop_search_char(&mut self) {
+        if let Some(input) = &mut self.search_input {
+            input.pop();
+        }
+    }
+
+    pub fn clear_search_input(&mut self) {
+        if let Some(input) = &mut self.search_input {
+            input.clear();
+        }
+    }
+
+    /// Submits the search input, returning the bytes to search and the start
+    /// offset for the worker.
+    pub fn submit_search(&mut self) -> Option<(Vec<u8>, u64)> {
+        let input = self.search_input.take()?;
+        let trimmed = input.trim().to_string();
+        if trimmed.is_empty() {
+            self.search = None;
+            self.highlight = None;
+            return None;
+        }
+        let Some(needle) = parse_hex_query(&trimmed) else {
+            self.search = Some(HexSearchState {
+                query: trimmed,
+                needle: Vec::new(),
+                searching: false,
+                message: Some("invalid search query".to_string()),
+            });
+            return None;
+        };
+        let start = self
+            .highlight
+            .map(|offset| offset.saturating_add(1))
+            .unwrap_or(self.offset);
+        self.search = Some(HexSearchState {
+            query: trimmed,
+            needle: needle.clone(),
+            searching: true,
+            message: None,
+        });
+        Some((needle, start))
+    }
+
+    /// Prepares a repeat search (`n`) from the previous search.
+    pub fn repeat_search(&mut self) -> Option<(Vec<u8>, u64)> {
+        let search = self.search.as_mut()?;
+        if search.needle.is_empty() {
+            return None;
+        }
+        search.searching = true;
+        search.message = None;
+        let needle = search.needle.clone();
+        let start = self
+            .highlight
+            .map(|offset| offset.saturating_add(needle.len() as u64))
+            .unwrap_or(self.offset);
+        Some((needle, start))
+    }
+
+    pub fn apply_search_result(&mut self, offset: Option<u64>) -> Option<u64> {
+        if let Some(search) = &mut self.search {
+            search.searching = false;
+            if offset.is_none() {
+                search.message = Some("not found".to_string());
+            }
+        }
+        if offset.is_none() {
+            self.loading = false;
+        }
+        self.highlight = offset;
+        offset
+    }
+
+    pub fn search_error(&mut self, message: String) {
+        if let Some(search) = &mut self.search {
+            search.searching = false;
+            search.message = Some(message);
+        }
+        self.loading = false;
+    }
+
+    /// Byte index range within the current page that matches the search.
+    pub fn highlight_range(&self) -> Option<(usize, usize)> {
+        let highlight = self.highlight?;
+        let needle_len = self.search.as_ref().map(|s| s.needle.len())?;
+        let page_start = self.offset;
+        let page_end = page_start.saturating_add(self.bytes.len() as u64);
+        if highlight < page_start || highlight >= page_end {
+            return None;
+        }
+        let start = (highlight - page_start) as usize;
+        let end = (start + needle_len).min(self.bytes.len());
+        Some((start, end))
+    }
+
+    pub fn format_offset(&self) -> String {
+        crate::preview::hex::format_offset(self.offset)
+    }
+}
+
+/// One visible row in the archive browser's virtual directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveNode {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub is_symlink: bool,
+}
+
+/// Builds the immediate children of `cwd` inside an archive listing.
+pub fn archive_nodes(entries: &[ArchiveEntry], cwd: &str) -> Vec<ArchiveNode> {
+    let prefix = if cwd.is_empty() {
+        String::new()
+    } else {
+        format!("{cwd}/")
+    };
+    let mut nodes: BTreeMap<String, ArchiveNode> = BTreeMap::new();
+    for entry in entries {
+        let relative = if prefix.is_empty() {
+            entry.path.as_str()
+        } else if let Some(rest) = entry.path.strip_prefix(&prefix) {
+            rest
+        } else {
+            continue;
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        if let Some((dir_name, _)) = relative.split_once('/') {
+            let path = if cwd.is_empty() {
+                dir_name.to_string()
+            } else {
+                format!("{cwd}/{dir_name}")
+            };
+            nodes.entry(dir_name.to_string()).or_insert(ArchiveNode {
+                name: dir_name.to_string(),
+                path,
+                is_dir: true,
+                size: 0,
+                is_symlink: false,
+            });
+        } else {
+            nodes
+                .entry(relative.to_string())
+                .or_insert_with(|| ArchiveNode {
+                    name: relative.to_string(),
+                    path: entry.path.clone(),
+                    is_dir: entry.is_dir,
+                    size: entry.size,
+                    is_symlink: entry.is_symlink,
+                });
+        }
+    }
+    let mut nodes: Vec<ArchiveNode> = nodes.into_values().collect();
+    nodes.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    nodes
+}
+
+/// State of the archive browser view.
+pub struct ArchiveViewerState {
+    pub archive_path: PathBuf,
+    pub name: String,
+    pub dest_dir: PathBuf,
+    pub format: String,
+    pub entries: Vec<ArchiveEntry>,
+    pub nodes: Vec<ArchiveNode>,
+    pub truncated: bool,
+    pub skipped_unsafe: usize,
+    /// Current virtual directory inside the archive (empty string = root).
+    pub cwd: String,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: u64,
+    pub preview: PreviewContent,
+    pub preview_generation: u64,
+    pub preview_target: Option<String>,
+    pub preview_loading: bool,
+    pub extracting: bool,
+    pub extract_generation: u64,
+    pub status: Option<String>,
+    pub viewport: Size,
+}
+
+impl ArchiveViewerState {
+    pub fn new(archive_path: PathBuf, name: String, dest_dir: PathBuf, viewport: Size) -> Self {
+        Self {
+            archive_path,
+            name,
+            dest_dir,
+            format: String::new(),
+            entries: Vec::new(),
+            nodes: Vec::new(),
+            truncated: false,
+            skipped_unsafe: 0,
+            cwd: String::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+            generation: 0,
+            preview: PreviewContent::Empty,
+            preview_generation: 0,
+            preview_target: None,
+            preview_loading: false,
+            extracting: false,
+            extract_generation: 0,
+            status: None,
+            viewport,
+        }
+    }
+
+    pub fn apply_listing(&mut self, listing: ArchiveListing) {
+        self.format = listing.format;
+        self.entries = listing.entries;
+        self.truncated = listing.truncated;
+        self.skipped_unsafe = listing.skipped_unsafe;
+        self.loading = false;
+        self.error = None;
+        self.rebuild_nodes();
+    }
+
+    pub fn set_error(&mut self, message: String) {
+        self.loading = false;
+        self.error = Some(message);
+        self.entries.clear();
+        self.nodes.clear();
+    }
+
+    pub fn rebuild_nodes(&mut self) {
+        self.nodes = archive_nodes(&self.entries, &self.cwd);
+        self.selected = self.selected.min(self.nodes.len().saturating_sub(1));
+    }
+
+    pub fn selected_node(&self) -> Option<&ArchiveNode> {
+        self.nodes.get(self.selected)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        if self.nodes.is_empty() {
+            self.selected = 0;
+            return false;
+        }
+        let len = self.nodes.len() as isize;
+        let next = (self.selected as isize + delta).rem_euclid(len) as usize;
+        let changed = next != self.selected;
+        self.selected = next;
+        changed
+    }
+
+    pub fn select_first(&mut self) -> bool {
+        let changed = self.selected != 0;
+        self.selected = 0;
+        changed
+    }
+
+    pub fn select_last(&mut self) -> bool {
+        let last = self.nodes.len().saturating_sub(1);
+        let changed = self.selected != last;
+        self.selected = last;
+        changed
+    }
+
+    /// Enters the selected virtual directory. Returns false for files.
+    pub fn enter_selected(&mut self) -> bool {
+        let Some(node) = self.selected_node().cloned() else {
+            return false;
+        };
+        if !node.is_dir {
+            return false;
+        }
+        self.cwd = node.path;
+        self.selected = 0;
+        self.preview = PreviewContent::Empty;
+        self.preview_target = None;
+        self.rebuild_nodes();
+        true
+    }
+
+    pub fn go_parent(&mut self) -> bool {
+        if self.cwd.is_empty() {
+            return false;
+        }
+        let previous = self.cwd.clone();
+        let parent = self
+            .cwd
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .unwrap_or_default();
+        let child_name = previous.rsplit('/').next().unwrap_or_default().to_string();
+        self.cwd = parent;
+        self.preview = PreviewContent::Empty;
+        self.preview_target = None;
+        self.rebuild_nodes();
+        if let Some(index) = self.nodes.iter().position(|node| node.name == child_name) {
+            self.selected = index;
+        }
+        true
+    }
+
+    pub fn previewable_selected(&self) -> Option<&ArchiveNode> {
+        let node = self.selected_node()?;
+        if node.is_dir || node.is_symlink {
+            None
+        } else {
+            Some(node)
+        }
+    }
+
+    pub fn apply_preview(
+        &mut self,
+        generation: u64,
+        entry_path: &str,
+        result: Result<PreviewContent, String>,
+    ) -> bool {
+        if generation != self.preview_generation
+            || self.preview_target.as_deref() != Some(entry_path)
+        {
+            return false;
+        }
+        self.preview_loading = false;
+        match result {
+            Ok(content) => {
+                self.preview = content;
+                self.status = None;
+            }
+            Err(err) => {
+                self.preview = PreviewContent::Error(err);
+            }
+        }
+        true
+    }
+
+    pub fn finish_extract(
+        &mut self,
+        generation: u64,
+        entry_path: &str,
+        result: Result<PathBuf, String>,
+    ) -> Option<Result<PathBuf, String>> {
+        if generation != self.extract_generation {
+            return None;
+        }
+        self.extracting = false;
+        match result {
+            Ok(path) => {
+                self.status = Some(format!("Extracted {entry_path} → {}", path.display()));
+                Some(Ok(path))
+            }
+            Err(err) => {
+                self.status = Some(format!("Extract failed: {err}"));
+                Some(Err(err))
+            }
+        }
+    }
+}
+
+/// State of the fullscreen PDF viewer.
+pub struct PdfViewerState {
+    pub path: PathBuf,
+    pub name: String,
+    /// Zero-based current page.
+    pub page: u16,
+    pub page_count: u32,
+    pub zoom: ZoomMode,
+    pub rotation: u8,
+    pub pan: (i32, i32),
+    pub viewport: Size,
+    pub image: Option<ViewerImage>,
+    pub text: Option<Vec<Line<'static>>>,
+    pub text_truncated: bool,
+    pub text_scroll: usize,
+    pub metadata: Option<Vec<String>>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub generation: u64,
+}
+
+impl PdfViewerState {
+    pub fn new(path: PathBuf, name: String, viewport: Size) -> Self {
+        Self {
+            path,
+            name,
+            page: 0,
+            page_count: 0,
+            zoom: ZoomMode::Fit,
+            rotation: 0,
+            pan: (0, 0),
+            viewport,
+            image: None,
+            text: None,
+            text_truncated: false,
+            text_scroll: 0,
+            metadata: None,
+            loading: true,
+            error: None,
+            generation: 0,
+        }
+    }
+
+    pub fn render_params(&self) -> ViewerRenderParams {
+        ViewerRenderParams {
+            viewport: self.viewport,
+            rotation: self.rotation % 4,
+            zoom: self.zoom,
+            pan: self.pan,
+            frame: 0,
+        }
+    }
+
+    fn reset_page_content(&mut self) {
+        self.image = None;
+        self.text = None;
+        self.text_truncated = false;
+        self.text_scroll = 0;
+        self.metadata = None;
+        self.error = None;
+        self.loading = true;
+        self.pan = (0, 0);
+    }
+
+    pub fn next_page(&mut self) -> bool {
+        if self.page_count == 0 || u32::from(self.page) + 1 >= self.page_count {
+            return false;
+        }
+        self.page += 1;
+        self.reset_page_content();
+        true
+    }
+
+    pub fn previous_page(&mut self) -> bool {
+        if self.page == 0 {
+            return false;
+        }
+        self.page -= 1;
+        self.reset_page_content();
+        true
+    }
+
+    pub fn first_page(&mut self) -> bool {
+        if self.page == 0 {
+            return false;
+        }
+        self.page = 0;
+        self.reset_page_content();
+        true
+    }
+
+    pub fn last_page(&mut self) -> bool {
+        if self.page_count == 0 {
+            return false;
+        }
+        let last = (self.page_count - 1).min(u32::from(u16::MAX)) as u16;
+        if self.page == last {
+            return false;
+        }
+        self.page = last;
+        self.reset_page_content();
+        true
+    }
+
+    fn effective_scale(&self) -> Option<f64> {
+        self.image.as_ref().map(|image| image.scale)
+    }
+
+    pub fn zoom_in(&mut self) -> bool {
+        let Some(current) = self.effective_scale() else {
+            return false;
+        };
+        let base = match self.zoom {
+            ZoomMode::Fit => current,
+            ZoomMode::Manual(value) => value,
+        };
+        self.zoom = ZoomMode::Manual((base * 1.25).clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE));
+        self.loading = true;
+        true
+    }
+
+    pub fn zoom_out(&mut self) -> bool {
+        let Some(current) = self.effective_scale() else {
+            return false;
+        };
+        let base = match self.zoom {
+            ZoomMode::Fit => current,
+            ZoomMode::Manual(value) => value,
+        };
+        self.zoom = ZoomMode::Manual((base / 1.25).clamp(MIN_VIEW_SCALE, MAX_VIEW_SCALE));
+        self.loading = true;
+        true
+    }
+
+    pub fn zoom_fit(&mut self) -> bool {
+        if self.zoom == ZoomMode::Fit {
+            return false;
+        }
+        self.zoom = ZoomMode::Fit;
+        self.loading = true;
+        true
+    }
+
+    pub fn zoom_100(&mut self) -> bool {
+        if self.zoom == ZoomMode::Manual(1.0) {
+            return false;
+        }
+        self.zoom = ZoomMode::Manual(1.0);
+        self.loading = true;
+        true
+    }
+
+    pub fn rotate_clockwise(&mut self) {
+        self.rotation = (self.rotation + 1) % 4;
+        self.pan = (0, 0);
+        self.loading = true;
+    }
+
+    pub fn rotate_counterclockwise(&mut self) {
+        self.rotation = (self.rotation + 3) % 4;
+        self.pan = (0, 0);
+        self.loading = true;
+    }
+
+    pub fn pan_by(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(image) = &self.image else {
+            return false;
+        };
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let (vp_w, vp_h) = image.viewport_pixels;
+        let step_x = (vp_w / 10).max(8) as i32;
+        let step_y = (vp_h / 10).max(8) as i32;
+        self.pan = (
+            self.pan.0.saturating_add(dx.saturating_mul(step_x)),
+            self.pan.1.saturating_add(dy.saturating_mul(step_y)),
+        );
+        self.loading = true;
+        true
+    }
+
+    pub fn scroll_text(&mut self, delta: isize, viewport_height: usize) -> bool {
+        let Some(lines) = &self.text else {
+            return false;
+        };
+        let max_scroll = lines.len().saturating_sub(viewport_height.max(1));
+        let next = if delta >= 0 {
+            self.text_scroll.saturating_add(delta as usize)
+        } else {
+            self.text_scroll.saturating_sub(delta.unsigned_abs())
+        }
+        .min(max_scroll);
+        let changed = next != self.text_scroll;
+        self.text_scroll = next;
+        changed
+    }
+
+    pub fn apply_result(&mut self, page_count: u32, result: Result<PdfPageContent, String>) {
+        self.loading = false;
+        if page_count > 0 {
+            self.page_count = page_count;
+        }
+        match result {
+            Ok(PdfPageContent::Image(image)) => {
+                self.pan = image.pan;
+                self.image = Some(*image);
+                self.text = None;
+                self.metadata = None;
+                self.error = None;
+            }
+            Ok(PdfPageContent::Text { lines, truncated }) => {
+                self.image = None;
+                self.text = Some(lines);
+                self.text_truncated = truncated;
+                self.text_scroll = 0;
+                self.metadata = None;
+                self.error = None;
+            }
+            Ok(PdfPageContent::Metadata { lines }) => {
+                self.image = None;
+                self.text = None;
+                self.metadata = Some(lines);
+                self.error = None;
+            }
+            Err(error) => {
+                self.image = None;
+                self.text = None;
+                self.metadata = None;
+                self.error = Some(error);
+            }
+        }
     }
 }
 
@@ -249,6 +1018,8 @@ pub struct PagerState {
     max_line_chars: usize,
     pub search_input: Option<String>,
     pub search: Option<SearchState>,
+    pub line_numbers: bool,
+    pub wrap: bool,
 }
 
 impl PagerState {
@@ -267,6 +1038,8 @@ impl PagerState {
             max_line_chars: 0,
             search_input: None,
             search: None,
+            line_numbers: false,
+            wrap: false,
         }
     }
 
@@ -355,6 +1128,19 @@ impl PagerState {
         let changed = self.scroll_y != bottom;
         self.scroll_y = bottom;
         changed
+    }
+
+    pub fn toggle_line_numbers(&mut self) -> bool {
+        self.line_numbers = !self.line_numbers;
+        self.line_numbers
+    }
+
+    pub fn toggle_wrap(&mut self) -> bool {
+        self.wrap = !self.wrap;
+        if self.wrap {
+            self.scroll_x = 0;
+        }
+        self.wrap
     }
 
     pub fn start_search(&mut self) {
@@ -636,6 +1422,154 @@ mod tests {
         );
         pager.ensure_visible(0);
         assert_eq!(pager.scroll_y, 0, "line 0 scrolled to the top");
+    }
+
+    #[test]
+    fn image_viewer_steps_gif_frames_and_toggles_metadata() {
+        let mut state = viewer_with_images(2);
+        assert!(!state.next_frame());
+        state.frame_count = 3;
+        assert!(state.next_frame());
+        assert_eq!(state.frame, 1);
+        assert!(state.previous_frame());
+        assert_eq!(state.frame, 0);
+        assert!(state.previous_frame());
+        assert_eq!(state.frame, 2);
+        assert!(!state.show_metadata);
+        state.toggle_metadata();
+        assert!(state.show_metadata);
+        state.next_image();
+        assert_eq!(state.frame, 0);
+        assert!(!state.show_metadata);
+    }
+
+    #[test]
+    fn pager_line_number_and_wrap_toggles() {
+        let mut pager = pager_with_lines();
+        assert!(!pager.line_numbers);
+        assert!(!pager.wrap);
+        assert!(pager.toggle_line_numbers());
+        assert!(pager.toggle_wrap());
+        pager.scroll_x = 5;
+        // Toggling wrap off keeps state; toggling on resets horizontal scroll.
+        assert!(!pager.toggle_wrap());
+        pager.scroll_x = 4;
+        assert!(pager.toggle_wrap());
+        assert_eq!(pager.scroll_x, 0);
+    }
+
+    #[test]
+    fn hex_viewer_navigation_clamps_to_file_bounds() {
+        let mut state = HexViewerState::new(PathBuf::from("/tmp/data.bin"), "data.bin".into(), 4);
+        state.apply_page(HexPage {
+            path: PathBuf::from("/tmp/data.bin"),
+            file_size: 100,
+            offset: 0,
+            bytes: vec![0; 64],
+        });
+        assert!(!state.scroll_rows(-1));
+        assert!(state.scroll_rows(1));
+        assert_eq!(state.offset, 16);
+        assert!(state.scroll_page(true));
+        assert_eq!(state.offset, 64);
+        assert!(state.go_bottom());
+        assert_eq!(state.offset, 96);
+        assert!(!state.go_bottom());
+        assert!(state.go_top());
+        assert_eq!(state.offset, 0);
+    }
+
+    #[test]
+    fn hex_viewer_search_parses_queries_and_highlights_page() {
+        let mut state = HexViewerState::new(PathBuf::from("/tmp/data.bin"), "data.bin".into(), 4);
+        state.apply_page(HexPage {
+            path: PathBuf::from("/tmp/data.bin"),
+            file_size: 32,
+            offset: 0,
+            bytes: b"hello needle tail".to_vec(),
+        });
+        state.start_search();
+        for ch in "0x6e6565646c65".chars() {
+            state.push_search_char(ch);
+        }
+        let (needle, start) = state.submit_search().unwrap();
+        assert_eq!(needle, b"needle");
+        assert_eq!(start, 0);
+        assert!(state.apply_search_result(Some(6)).is_some());
+        assert_eq!(state.highlight_range(), Some((6, 12)));
+        assert!(state.repeat_search().is_some());
+    }
+
+    #[test]
+    fn archive_nodes_navigate_virtual_directories() {
+        let entries = vec![
+            ArchiveEntry {
+                path: "dir/a.txt".to_string(),
+                size: 3,
+                is_dir: false,
+                is_symlink: false,
+            },
+            ArchiveEntry {
+                path: "dir/sub/b.txt".to_string(),
+                size: 4,
+                is_dir: false,
+                is_symlink: false,
+            },
+            ArchiveEntry {
+                path: "top.txt".to_string(),
+                size: 5,
+                is_dir: false,
+                is_symlink: false,
+            },
+        ];
+        let mut state = ArchiveViewerState::new(
+            PathBuf::from("/tmp/a.zip"),
+            "a.zip".into(),
+            PathBuf::from("/tmp"),
+            Size::new(100, 30),
+        );
+        state.apply_listing(ArchiveListing {
+            format: "zip".into(),
+            entries,
+            truncated: false,
+            skipped_unsafe: 0,
+            single_stream: false,
+        });
+        assert_eq!(state.nodes.len(), 2);
+        assert_eq!(state.nodes[0].name, "dir");
+        assert!(state.nodes[0].is_dir);
+        assert!(state.enter_selected());
+        assert_eq!(state.cwd, "dir");
+        assert_eq!(state.nodes.len(), 2);
+        assert_eq!(state.nodes[0].name, "sub");
+        assert!(state.go_parent());
+        assert_eq!(state.cwd, "");
+    }
+
+    #[test]
+    fn pdf_state_switches_pages_and_handles_text_fallback() {
+        let mut state = PdfViewerState::new(
+            PathBuf::from("/tmp/doc.pdf"),
+            "doc.pdf".into(),
+            Size::new(80, 20),
+        );
+        state.apply_result(
+            3,
+            Ok(crate::preview::pdf::PdfPageContent::Text {
+                lines: vec![Line::raw("page one")],
+                truncated: false,
+            }),
+        );
+        assert_eq!(state.page_count, 3);
+        assert_eq!(state.text.as_ref().unwrap().len(), 1);
+        assert!(state.next_page());
+        assert_eq!(state.page, 1);
+        assert!(state.loading);
+        assert!(state.last_page());
+        assert_eq!(state.page, 2);
+        assert!(state.first_page());
+        assert_eq!(state.page, 0);
+        assert!(!state.previous_page());
     }
 
     #[test]

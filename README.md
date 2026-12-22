@@ -15,16 +15,62 @@ desktop openers (`xdg-open`, `open`, etc.).
   `h`/`l` for horizontal scroll, `/` to search, `n`/`N` for matches, `q`/`Esc` to close).
 - **Image** (`png`, `jpg`/`jpeg`, `webp`, `gif`) — built-in fullscreen terminal viewer
   with zoom (`+`/`-`), fit (`0`), 100% (`1`), rotate (`r`/`R`), pan (arrows or `hjkl`),
-  next/previous image (`n`/`p`), and close (`q`/`Esc`). Decoding and resizing run off the
-  UI thread; EXIF orientation is respected and oversized images are rejected.
+  next/previous image (`n`/`p`), GIF frame stepping (`,`/`.`), EXIF/details overlay
+  (`i`), and close (`q`/`Esc`). Decoding and resizing run off the UI thread; EXIF
+  orientation is respected and oversized images are rejected.
+- **Text** — `$EDITOR`, or the internal pager with search (`/`, `n`/`N`), line-number
+  (`#`) and wrap (`w`) toggles; encoding detection handles UTF-8, UTF-16 BOMs and
+  Latin-1/CP1252, and tabs expand to 4 spaces. Previews stop at the configured byte cap
+  (64 KB by default) with a truncation notice.
 - **Executable** — asks for confirmation, then runs in the terminal with the TUI
   suspended.
-- **Binary / PDF / archive / other** — shows a metadata overlay with a terminal-only
-  notice. Built-in hex, PDF, and archive viewers are planned for Milestone 9.
+- **Binary** (or `x` on any regular file) — built-in hex viewer with offset/hex/ASCII
+  columns, paged/row navigation, and byte/string search (`/`, `n`). Reads are seeked
+  and bounded, so large files never load fully.
+- **Archive** (`zip`, `tar`, `tar.gz`/`tgz`, `tar.xz`/`txz`, `tar.zst`/`tzst`,
+  single-stream `gz`/`xz`/`zst`) — built-in browser with virtual directories, text/image
+  entry previews, and safe extraction to the current directory (`e`). Traversal paths,
+  symlinks, existing destinations, and decompression bombs are rejected.
+- **PDF** — built-in terminal page viewer using `pdftoppm` when available (page
+  navigation, zoom, rotate, pan), with `pdftotext` or metadata fallback when poppler
+  tools are missing. Page rendering caches are bounded.
+- **Audio / video** — pure-Rust metadata preview/details (container, codecs, duration,
+  bitrate, sample rate/channels, dimensions, common tags); no playback or GUI opener.
 - **Special files** (FIFOs, sockets, device nodes) — content previews are skipped;
   entering shows metadata.
 
 External filesystem changes refresh the current and parent listings automatically.
+
+## Configuration
+
+kuro reads `~/.config/kuro/config.toml` by default. Use `--config <path>` to point at
+another file, or generate a documented default with:
+
+```bash
+kuro --write-config [--config <path>]
+```
+
+Invalid config files are reported in the status bar while kuro starts with defaults.
+Supported options include:
+
+- `hidden_files`, `follow_symlinks`, `mouse`, `editor`
+- `[sort]` key/direction/dirs-first
+- `[layout]` initial `tabs` (1–8), `preview` and `parent` pane toggles
+- `[preview]` `text_max_bytes` (bounded, default 64 KB), cache entry limits, image and
+  PDF cache limits
+- `[delete]` `use_trash` (false makes the default delete action permanent)
+- `[theme]` `name` (`default`, `light`, `high-contrast`, `solarized`), `depth`
+  (`auto`, `truecolor`, `256`, `16`), and `[theme.colors]` role overrides
+- `[keybindings]` action-name remaps such as `move_down = ["j", "Down"]` or `help = "F1"`
+  (conflicts are rejected; `?` help shows active bindings)
+- `[[handlers]]` ordered rules matching `kind`, `extension`, `mime`, and/or `glob` to
+  either an internal viewer (`image`, `pager`, `hex`, `archive`, `pdf`, `metadata`,
+  `editor`) or a terminal command template:
+  - `command = ["tool", "{path}"]` runs argv directly without a shell
+  - `command = "tool {path}"` with `shell = true` runs `sh -c` (values are shell-quoted)
+  - placeholders: `{path}`, `{dir}`, `{name}`, `{selected}`
+  - GUI openers (`xdg-open`, `open`, `gio open`, browsers, etc.) are rejected at
+    validation time; kuro stays terminal-only.
 
 ## Navigation and file keys
 
@@ -59,7 +105,12 @@ External filesystem changes refresh the current and parent listings automaticall
   toggle directories-first
 - `M`: toggle mouse capture (click select, double-click enter, wheel scroll);
   off by default, or start with `KURO_MOUSE=1`
+- `x`: open selected file in the hex viewer
 - `?`: keybinding help overlay
+- In the archive browser: `Enter`/`l` open dir, `h`/`Backspace` up, `e` extract
+  selection to the current directory
+- In the PDF viewer: `n`/`p` (or arrows/PageUp/PageDown) change pages; zoom/rotate/pan
+  match the image viewer; `j`/`k` scroll text fallback
 - `Ctrl+D` / `Ctrl+U`: scroll preview; `q` or `Ctrl+C`: quit
 
 ## Shell integration

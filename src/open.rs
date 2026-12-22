@@ -26,6 +26,8 @@ pub enum FileKind {
     Image,
     Pdf,
     Archive,
+    Audio,
+    Video,
     Binary,
     Executable,
     Special,
@@ -41,6 +43,8 @@ impl FileKind {
             Self::Image => "Image",
             Self::Pdf => "PDF document",
             Self::Archive => "Archive",
+            Self::Audio => "Audio",
+            Self::Video => "Video",
             Self::Binary => "Binary file",
             Self::Executable => "Executable",
             Self::Special => "Special file",
@@ -208,6 +212,12 @@ pub fn quick_classify(entry: &FileEntry) -> FileKind {
             return FileKind::Archive;
         }
     }
+    if crate::preview::media::is_audio_path(&entry.path) {
+        return FileKind::Audio;
+    }
+    if crate::preview::media::is_video_path(&entry.path) {
+        return FileKind::Video;
+    }
     if is_executable(entry) {
         return FileKind::Executable;
     }
@@ -219,6 +229,41 @@ pub fn quick_classify(entry: &FileEntry) -> FileKind {
     FileKind::Unsupported
 }
 
+/// Cheap MIME guess from the entry's extension (UI-safe, no file IO).
+pub fn quick_mime(entry: &FileEntry) -> Option<String> {
+    if entry.is_dir || entry.is_special {
+        return None;
+    }
+    let ext = extension_lower(&entry.path)?;
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "xz" | "txz" => "application/x-xz",
+        "zst" | "zstd" | "tzst" => "application/zstd",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" | "wave" => "audio/wav",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" | "aac" => "audio/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        _ if is_text_extension(&ext) => "text/plain",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
 /// Returns the editor command configured through `$EDITOR`, if any.
 pub fn configured_editor() -> Option<String> {
     std::env::var("EDITOR")
@@ -227,11 +272,17 @@ pub fn configured_editor() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Classification {
+    kind: FileKind,
+    mime: Option<String>,
+}
+
 /// Worker-side classification with magic-byte sniffing and caching.
 ///
 /// `classify` may perform file IO and must never be called on the UI thread.
 pub struct Classifier {
-    cache: Mutex<LruCache<PathBuf, FileKind>>,
+    cache: Mutex<LruCache<PathBuf, Classification>>,
 }
 
 impl Default for Classifier {
@@ -251,23 +302,29 @@ impl Classifier {
     }
 
     /// Classifies `entry`, consulting the per-path cache first.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn classify(&self, entry: &FileEntry) -> FileKind {
-        if let Some(kind) = self.cached(&entry.path) {
-            return kind;
-        }
-        let kind = classify_entry(entry);
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.put(entry.path.clone(), kind);
-        }
-        kind
+        self.classify_with_mime(entry).0
     }
 
-    fn cached(&self, path: &Path) -> Option<FileKind> {
+    /// Classifies `entry` and returns its sniffed/known MIME type.
+    pub fn classify_with_mime(&self, entry: &FileEntry) -> (FileKind, Option<String>) {
+        if let Some(cached) = self.cached(&entry.path) {
+            return (cached.kind, cached.mime);
+        }
+        let classification = classify_entry_details(entry);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.put(entry.path.clone(), classification.clone());
+        }
+        (classification.kind, classification.mime)
+    }
+
+    fn cached(&self, path: &Path) -> Option<Classification> {
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.get(path).copied()
+        cache.get(path).cloned()
     }
 
     /// Drops all cached classifications, e.g. after filesystem mutations.
@@ -282,12 +339,23 @@ impl Classifier {
 
 /// Classifies an entry from its metadata, extension, and (when needed)
 /// leading content bytes. Runs on the worker thread.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn classify_entry(entry: &FileEntry) -> FileKind {
+    classify_entry_details(entry).kind
+}
+
+fn classify_entry_details(entry: &FileEntry) -> Classification {
     if entry.is_dir {
-        return FileKind::Dir;
+        return Classification {
+            kind: FileKind::Dir,
+            mime: None,
+        };
     }
     if entry.is_special {
-        return FileKind::Special;
+        return Classification {
+            kind: FileKind::Special,
+            mime: None,
+        };
     }
     let quick = quick_classify(entry);
     match quick {
@@ -297,27 +365,46 @@ pub fn classify_entry(entry: &FileEntry) -> FileKind {
         | FileKind::Image
         | FileKind::Pdf
         | FileKind::Archive
+        | FileKind::Audio
+        | FileKind::Video
         | FileKind::Executable
         | FileKind::Special => {
-            return quick;
+            return Classification {
+                kind: quick,
+                mime: quick_mime(entry),
+            };
         }
         FileKind::Text | FileKind::Binary | FileKind::Unsupported => {}
     }
 
     let bytes = match read_sniff_bytes(&entry.path) {
         Ok(bytes) => bytes,
-        Err(_) => return quick,
+        Err(_) => {
+            return Classification {
+                kind: quick,
+                mime: quick_mime(entry),
+            };
+        }
     };
     if let Some(kind) = magic_kind(&bytes) {
-        return kind;
+        let mime = infer::get(&bytes)
+            .map(|kind| kind.mime_type().to_string())
+            .or_else(|| quick_mime(entry));
+        return Classification { kind, mime };
     }
-    if crate::preview::text::is_binary(&bytes) {
-        return FileKind::Binary;
-    }
-    if is_utf8_prefix(&bytes) {
-        FileKind::Text
+    if crate::preview::text::looks_like_text(&bytes) {
+        Classification {
+            kind: FileKind::Text,
+            mime: Some("text/plain".to_string()),
+        }
     } else {
-        FileKind::Binary
+        let mime = infer::get(&bytes)
+            .map(|kind| kind.mime_type().to_string())
+            .or_else(|| Some("application/octet-stream".to_string()));
+        Classification {
+            kind: FileKind::Binary,
+            mime,
+        }
     }
 }
 
@@ -350,16 +437,9 @@ fn magic_kind(bytes: &[u8]) -> Option<FileKind> {
         | "application/zstd"
         | "application/x-7z-compressed"
         | "application/vnd.rar" => Some(FileKind::Archive),
+        mime if mime.starts_with("audio/") => Some(FileKind::Audio),
+        mime if mime.starts_with("video/") => Some(FileKind::Video),
         _ => None,
-    }
-}
-
-/// Accepts valid UTF-8 prefixes, including one cut mid-codepoint by the sniff
-/// cap.
-fn is_utf8_prefix(bytes: &[u8]) -> bool {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => true,
-        Err(err) => err.error_len().is_none(),
     }
 }
 
@@ -417,6 +497,19 @@ mod tests {
         assert_eq!(
             quick_classify(&entry(Path::new("/tmp/notes.txt"), false, 0o644)),
             FileKind::Text
+        );
+        assert_eq!(
+            quick_classify(&entry(Path::new("/tmp/song.mp3"), false, 0o644)),
+            FileKind::Audio
+        );
+        assert_eq!(
+            quick_classify(&entry(Path::new("/tmp/clip.mp4"), false, 0o644)),
+            FileKind::Video
+        );
+        assert_eq!(
+            quick_classify(&entry(Path::new("/tmp/app.ts"), false, 0o644)),
+            FileKind::Text,
+            ".ts remains TypeScript text, not video transport stream"
         );
         assert_eq!(
             quick_classify(&entry(Path::new("/tmp/mystery"), false, 0o644)),

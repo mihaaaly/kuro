@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 
-use super::{DirListing, normalize_path, read_dir_detailed};
+use super::{DirListing, normalize_path, read_dir_detailed_options};
 
 /// Maximum number of results buffered before the worker applies backpressure.
 pub const DIR_RESULT_CAPACITY: usize = 8;
@@ -46,8 +46,16 @@ pub struct DirectoryWorker {
 
 impl DirectoryWorker {
     /// Spawns a directory worker using the real filesystem reader.
+    #[allow(dead_code)]
     pub fn spawn() -> Self {
-        Self::spawn_with_reader(Arc::new(default_reader))
+        Self::spawn_with_follow_symlinks(true)
+    }
+
+    /// Spawns a directory worker that optionally follows symlink metadata.
+    pub fn spawn_with_follow_symlinks(follow_symlinks: bool) -> Self {
+        Self::spawn_with_reader(Arc::new(move |path: &Path, show_hidden: bool| {
+            default_reader_options(path, show_hidden, follow_symlinks)
+        }))
     }
 
     fn spawn_with_reader(reader: Arc<DirReader>) -> Self {
@@ -151,11 +159,16 @@ impl Drop for DirectoryWorker {
     }
 }
 
-fn default_reader(path: &Path, show_hidden: bool) -> Result<DirListing, String> {
-    let detail = read_dir_detailed(path, show_hidden).map_err(|err| err.to_string())?;
+fn default_reader_options(
+    path: &Path,
+    show_hidden: bool,
+    follow_symlinks: bool,
+) -> Result<DirListing, String> {
+    let detail = read_dir_detailed_options(path, show_hidden, follow_symlinks)
+        .map_err(|err| err.to_string())?;
     let parent_entries = path
         .parent()
-        .and_then(|parent| read_dir_detailed(parent, show_hidden).ok())
+        .and_then(|parent| read_dir_detailed_options(parent, show_hidden, follow_symlinks).ok())
         .map(|listing| listing.entries)
         .unwrap_or_default();
     Ok(DirListing {

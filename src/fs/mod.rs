@@ -137,6 +137,15 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<FileEntry>> {
 /// aborting the whole listing. Opening the directory itself still fails with
 /// an error.
 pub fn read_dir_detailed(path: &Path, show_hidden: bool) -> io::Result<DirListing> {
+    read_dir_detailed_options(path, show_hidden, true)
+}
+
+/// Like [`read_dir_detailed`], optionally following symlinks for metadata.
+pub fn read_dir_detailed_options(
+    path: &Path,
+    show_hidden: bool,
+    follow_symlinks: bool,
+) -> io::Result<DirListing> {
     let mut listing = DirListing::default();
     for dir_entry in fs::read_dir(path)? {
         let dir_entry = match dir_entry {
@@ -171,28 +180,38 @@ pub fn read_dir_detailed(path: &Path, show_hidden: bool) -> io::Result<DirListin
             }
         };
         let is_symlink = lmeta.file_type().is_symlink();
-        let (is_dir, size, mode, is_special, mtime) = match resolve_metadata(&entry_path, &lmeta) {
-            Ok(meta) => {
-                let is_dir = meta.is_dir();
-                let file_type = meta.file_type();
-                let is_special = !file_type.is_file() && !file_type.is_dir();
-                (
-                    is_dir,
-                    if is_dir { 0 } else { meta.len() },
-                    meta.permissions().mode() & 0o7777,
-                    is_special,
-                    mtime_secs(&meta),
-                )
-            }
-            // Broken symlinks and symlink cycles fall back to the link's own
-            // metadata and are never treated as special content sources.
-            Err(_) => (
+        let (is_dir, size, mode, is_special, mtime) = if is_symlink && !follow_symlinks {
+            (
                 false,
-                0,
+                lmeta.len(),
                 lmeta.permissions().mode() & 0o7777,
                 false,
                 mtime_secs(&lmeta),
-            ),
+            )
+        } else {
+            match resolve_metadata(&entry_path, &lmeta) {
+                Ok(meta) => {
+                    let is_dir = meta.is_dir();
+                    let file_type = meta.file_type();
+                    let is_special = !file_type.is_file() && !file_type.is_dir();
+                    (
+                        is_dir,
+                        if is_dir { 0 } else { meta.len() },
+                        meta.permissions().mode() & 0o7777,
+                        is_special,
+                        mtime_secs(&meta),
+                    )
+                }
+                // Broken symlinks and symlink cycles fall back to the link's
+                // own metadata and are never treated as special content sources.
+                Err(_) => (
+                    false,
+                    0,
+                    lmeta.permissions().mode() & 0o7777,
+                    false,
+                    mtime_secs(&lmeta),
+                ),
+            }
         };
         listing.entries.push(FileEntry {
             name,
@@ -636,5 +655,30 @@ mod tests {
         assert!(matches_filter("Report.PDF", "pdf"));
         assert!(matches_filter("Report.PDF", ""));
         assert!(!matches_filter("Report.PDF", "txt"));
+    }
+    #[test]
+    fn follow_symlinks_option_controls_symlink_metadata() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("target")).unwrap();
+        symlink(tmp.path().join("target"), tmp.path().join("link")).unwrap();
+
+        let followed = read_dir_detailed_options(tmp.path(), false, true).unwrap();
+        let link = followed
+            .entries
+            .iter()
+            .find(|entry| entry.name == "link")
+            .unwrap();
+        assert!(link.is_symlink);
+        assert!(link.is_dir);
+
+        let unfollowed = read_dir_detailed_options(tmp.path(), false, false).unwrap();
+        let link = unfollowed
+            .entries
+            .iter()
+            .find(|entry| entry.name == "link")
+            .unwrap();
+        assert!(link.is_symlink);
+        assert!(!link.is_dir);
+        assert!(!link.is_special);
     }
 }

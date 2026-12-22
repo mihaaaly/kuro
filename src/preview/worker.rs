@@ -15,7 +15,10 @@ use ratatui::layout::Size;
 use crate::fs::FileEntry;
 use crate::open::{Classifier, FileKind};
 
+use super::hex::{self, HexPage, MAX_HEX_SEARCH_BYTES};
 use super::image::{ViewerImage, ViewerRenderParams};
+use super::pdf::{self, PdfPageContent, PdfRenderer, PdfTools};
+use super::text::MAX_PREVIEW_BYTES;
 use super::{PreviewContent, PreviewContext, PreviewRegistry};
 
 /// Combined budget for cached text and directory previews.
@@ -29,6 +32,23 @@ pub struct PreviewResult {
     pub generation: u64,
     pub content: PreviewContent,
     pub kind: FileKind,
+    pub mime: Option<String>,
+}
+
+/// Bounded cache settings passed to [`PreviewWorker::spawn_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewWorkerConfig {
+    pub preview_cache_entries: usize,
+    pub pdf_page_cache_pages: usize,
+}
+
+impl Default for PreviewWorkerConfig {
+    fn default() -> Self {
+        Self {
+            preview_cache_entries: PREVIEW_CACHE_CAPACITY,
+            pdf_page_cache_pages: pdf::PDF_PAGE_CACHE_CAPACITY,
+        }
+    }
 }
 
 /// A completed fullscreen image render.
@@ -39,11 +59,41 @@ pub struct ViewerRenderResult {
     pub result: Result<ViewerImage, String>,
 }
 
+/// A completed hex page load.
+#[derive(Debug)]
+pub struct HexLoadResult {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub offset: u64,
+    pub result: Result<HexPage, String>,
+}
+
+/// A completed hex byte/string search.
+#[derive(Debug)]
+pub struct HexSearchResult {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub result: Result<Option<u64>, String>,
+}
+
+/// A completed PDF page render/text/metadata result.
+#[derive(Debug)]
+pub struct PdfRenderResult {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub page: u16,
+    pub page_count: u32,
+    pub result: Result<PdfPageContent, String>,
+}
+
 /// Messages delivered from the worker thread to the UI thread.
 #[derive(Debug)]
 pub enum WorkerResult {
     Preview(PreviewResult),
     Viewer(Box<ViewerRenderResult>),
+    Hex(Box<HexLoadResult>),
+    HexSearch(Box<HexSearchResult>),
+    Pdf(Box<PdfRenderResult>),
 }
 
 impl WorkerResult {
@@ -51,6 +101,9 @@ impl WorkerResult {
         match self {
             Self::Preview(result) => result.generation,
             Self::Viewer(result) => result.generation,
+            Self::Hex(result) => result.generation,
+            Self::HexSearch(result) => result.generation,
+            Self::Pdf(result) => result.generation,
         }
     }
 }
@@ -66,12 +119,35 @@ enum WorkerRequest {
         path: PathBuf,
         params: ViewerRenderParams,
     },
+    Hex {
+        generation: u64,
+        path: PathBuf,
+        offset: u64,
+        rows: usize,
+    },
+    HexSearch {
+        generation: u64,
+        path: PathBuf,
+        needle: Vec<u8>,
+        start: u64,
+        max_scan: u64,
+    },
+    Pdf {
+        generation: u64,
+        path: PathBuf,
+        page: u16,
+        params: ViewerRenderParams,
+    },
 }
 
 impl WorkerRequest {
     fn generation(&self) -> u64 {
         match self {
-            Self::Preview { generation, .. } | Self::Viewer { generation, .. } => *generation,
+            Self::Preview { generation, .. }
+            | Self::Viewer { generation, .. }
+            | Self::Hex { generation, .. }
+            | Self::HexSearch { generation, .. }
+            | Self::Pdf { generation, .. } => *generation,
         }
     }
 }
@@ -89,8 +165,17 @@ pub struct PreviewWorker {
 }
 
 impl PreviewWorker {
-    /// Spawns the worker thread with the supplied preview registry.
+    /// Spawns the worker thread with the supplied preview registry and
+    /// default cache capacities.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn(registry: PreviewRegistry) -> Self {
+        Self::spawn_with_config(registry, PreviewWorkerConfig::default())
+    }
+
+    /// Spawns the worker thread with configured bounded cache capacities.
+    pub fn spawn_with_config(registry: PreviewRegistry, config: PreviewWorkerConfig) -> Self {
+        let preview_cache_entries = config.preview_cache_entries.clamp(1, 256);
+        let pdf_page_cache_pages = config.pdf_page_cache_pages.clamp(1, 32);
         let (wake_tx, wake_rx) = bounded::<()>(1);
         let (result_tx, result_rx) = bounded::<WorkerResult>(PREVIEW_RESULT_CAPACITY);
         let result_tx_keepalive = result_tx.clone();
@@ -114,6 +199,8 @@ impl PreviewWorker {
                     worker_generation,
                     worker_epoch,
                     thread_stop,
+                    preview_cache_entries,
+                    pdf_page_cache_pages,
                 )
             })
             .expect("failed to spawn preview worker thread");
@@ -154,6 +241,43 @@ impl PreviewWorker {
         self.queue_request(WorkerRequest::Viewer {
             generation,
             path: path.to_path_buf(),
+            params,
+        });
+        generation
+    }
+
+    /// Queues a hex viewer page load and returns its generation ID.
+    pub fn request_hex_page(&self, path: &Path, offset: u64, rows: usize) -> u64 {
+        let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.queue_request(WorkerRequest::Hex {
+            generation,
+            path: path.to_path_buf(),
+            offset,
+            rows,
+        });
+        generation
+    }
+
+    /// Queues a hex byte/string search and returns its generation ID.
+    pub fn request_hex_search(&self, path: &Path, needle: &[u8], start: u64) -> u64 {
+        let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.queue_request(WorkerRequest::HexSearch {
+            generation,
+            path: path.to_path_buf(),
+            needle: needle.to_vec(),
+            start,
+            max_scan: MAX_HEX_SEARCH_BYTES,
+        });
+        generation
+    }
+
+    /// Queues a PDF page render and returns its generation ID.
+    pub fn request_pdf_page(&self, path: &Path, page: u16, params: ViewerRenderParams) -> u64 {
+        let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.queue_request(WorkerRequest::Pdf {
+            generation,
+            path: path.to_path_buf(),
+            page,
             params,
         });
         generation
@@ -230,6 +354,7 @@ impl Drop for PreviewWorker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     registry: PreviewRegistry,
     wake_rx: Receiver<()>,
@@ -238,11 +363,14 @@ fn worker_loop(
     current_generation: Arc<AtomicU64>,
     cache_epoch: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    preview_cache_entries: usize,
+    pdf_page_cache_pages: usize,
 ) {
     let image_previewer = registry.image_previewer();
     let classifier = Classifier::new();
+    let pdf_renderer = PdfRenderer::with_page_capacity(PdfTools::detect(), pdf_page_cache_pages);
     let mut cache: LruCache<PathBuf, PreviewContent> =
-        LruCache::new(NonZeroUsize::new(PREVIEW_CACHE_CAPACITY).expect("non-zero capacity"));
+        LruCache::new(NonZeroUsize::new(preview_cache_entries).expect("non-zero capacity"));
     let mut seen_epoch = cache_epoch.load(Ordering::SeqCst);
 
     while wake_rx.recv().is_ok() {
@@ -269,6 +397,7 @@ fn worker_loop(
                 cache.clear();
                 classifier.clear();
                 image_previewer.clear_decoded();
+                pdf_renderer.clear_caches();
                 seen_epoch = epoch;
             }
 
@@ -279,7 +408,7 @@ fn worker_loop(
                     image_size,
                 } => {
                     let key = entry.path.clone();
-                    let kind = classifier.classify(&entry);
+                    let (kind, mime) = classifier.classify_with_mime(&entry);
                     let content = match cache.get(&key) {
                         Some(cached) => cached.clone(),
                         None => {
@@ -306,6 +435,7 @@ fn worker_loop(
                         generation,
                         content,
                         kind,
+                        mime,
                     });
                     if !send_worker_result(&result_tx, result, &stop, &current_generation) {
                         return;
@@ -329,9 +459,145 @@ fn worker_loop(
                         return;
                     }
                 }
+                WorkerRequest::Hex {
+                    generation,
+                    path,
+                    offset,
+                    rows,
+                } => {
+                    let result =
+                        hex::read_hex_page(&path, offset, rows).map_err(|err| err.to_string());
+                    if generation != current_generation.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let result = WorkerResult::Hex(Box::new(HexLoadResult {
+                        generation,
+                        path,
+                        offset,
+                        result,
+                    }));
+                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                        return;
+                    }
+                }
+                WorkerRequest::HexSearch {
+                    generation,
+                    path,
+                    needle,
+                    start,
+                    max_scan,
+                } => {
+                    let result = hex::find_bytes(&path, &needle, start, max_scan, || {
+                        stop.load(Ordering::SeqCst)
+                            || generation != current_generation.load(Ordering::SeqCst)
+                    })
+                    .map_err(|err| err.to_string());
+                    if generation != current_generation.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let result = WorkerResult::HexSearch(Box::new(HexSearchResult {
+                        generation,
+                        path,
+                        result,
+                    }));
+                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                        return;
+                    }
+                }
+                WorkerRequest::Pdf {
+                    generation,
+                    path,
+                    page,
+                    params,
+                } => {
+                    let page_count = pdf_renderer.page_count(&path);
+                    let result = render_pdf_page(
+                        &pdf_renderer,
+                        &image_previewer,
+                        &path,
+                        page,
+                        page_count,
+                        &params,
+                    );
+                    if generation != current_generation.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let result = WorkerResult::Pdf(Box::new(PdfRenderResult {
+                        generation,
+                        path,
+                        page,
+                        page_count,
+                        result,
+                    }));
+                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                        return;
+                    }
+                }
             }
         }
     }
+}
+
+fn render_pdf_page(
+    pdf_renderer: &PdfRenderer,
+    image_previewer: &super::image::ImagePreviewer,
+    path: &Path,
+    page: u16,
+    page_count: u32,
+    params: &ViewerRenderParams,
+) -> Result<PdfPageContent, String> {
+    let tools = pdf_renderer.tools();
+    if tools.has_renderer() {
+        match pdf_renderer.render_page(image_previewer, path, page, params) {
+            Ok(image) => return Ok(PdfPageContent::Image(Box::new(image))),
+            Err(render_error) => {
+                if let Some((lines, truncated)) =
+                    pdf::extract_page_text(path, page, tools, MAX_PREVIEW_BYTES)
+                {
+                    return Ok(PdfPageContent::Text {
+                        lines: lines.into_iter().map(ratatui::text::Line::raw).collect(),
+                        truncated,
+                    });
+                }
+                return Ok(PdfPageContent::Metadata {
+                    lines: pdf_fallback_lines(
+                        path,
+                        page,
+                        page_count,
+                        &format!("page rendering failed: {render_error}"),
+                    ),
+                });
+            }
+        }
+    }
+    if let Some((lines, truncated)) = pdf::extract_page_text(path, page, tools, MAX_PREVIEW_BYTES) {
+        return Ok(PdfPageContent::Text {
+            lines: lines.into_iter().map(ratatui::text::Line::raw).collect(),
+            truncated,
+        });
+    }
+    Ok(PdfPageContent::Metadata {
+        lines: pdf_fallback_lines(
+            path,
+            page,
+            page_count,
+            "page rendering unavailable (pdftoppm/pdftotext not found)",
+        ),
+    })
+}
+
+fn pdf_fallback_lines(path: &Path, page: u16, page_count: u32, note: &str) -> Vec<String> {
+    let size = std::fs::metadata(path)
+        .map(|meta| crate::fs::format_size(meta.len()))
+        .unwrap_or_else(|_| "?".to_string());
+    vec![
+        format!("PDF: {}", path.display()),
+        format!("Size: {size}"),
+        format!("Page {}/{}", page.saturating_add(1), page_count.max(1)),
+        String::new(),
+        note.to_string(),
+        "Install poppler-utils (pdftoppm/pdftotext) for page rendering/text fallback.".to_string(),
+    ]
 }
 
 fn send_worker_result(
@@ -549,6 +815,7 @@ mod tests {
                 rotation: 1,
                 zoom: ZoomMode::Fit,
                 pan: (0, 0),
+                frame: 0,
             },
         );
         match worker

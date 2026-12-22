@@ -1,7 +1,12 @@
 //! Preview abstraction: content model, previewer trait, and registry.
 
+pub mod archive;
+pub mod archive_worker;
 pub mod dir;
+pub mod hex;
 pub mod image;
+pub mod media;
+pub mod pdf;
 pub mod text;
 pub mod worker;
 
@@ -133,15 +138,32 @@ impl PreviewRegistry {
         Self::with_picker(Picker::halfblocks())
     }
 
-    /// Registry with directory, image, and text previews.
+    /// Registry with directory, image, and text previews using defaults.
     pub fn with_picker(picker: Picker) -> Self {
-        let image_previewer = std::sync::Arc::new(image::ImagePreviewer::new(picker));
+        Self::with_picker_and_config(picker, text::MAX_PREVIEW_BYTES, image::IMAGE_CACHE_CAPACITY)
+    }
+
+    /// Registry with configured text read cap and decoded-image cache size.
+    pub fn with_picker_and_config(
+        picker: Picker,
+        text_max_bytes: usize,
+        image_cache_entries: usize,
+    ) -> Self {
+        let image_previewer = std::sync::Arc::new(image::ImagePreviewer::with_cache_capacity(
+            picker,
+            image_cache_entries,
+        ));
         let mut registry = Self {
             previewers: Vec::new(),
             image_previewer: std::sync::Arc::clone(&image_previewer),
         };
         // `register` inserts at the front, so add lower priority first.
-        registry.register(Box::new(text::TextPreviewer::new()));
+        registry.register(Box::new(text::TextPreviewer::with_max_bytes(
+            text_max_bytes,
+        )));
+        registry.register(Box::new(pdf::PdfPreviewer));
+        registry.register(Box::new(archive::ArchivePreviewer));
+        registry.register(Box::new(media::MediaPreviewer));
         registry.register(Box::new(image_previewer));
         registry.register(Box::new(dir::DirPreviewer));
         registry

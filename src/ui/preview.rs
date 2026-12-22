@@ -12,7 +12,9 @@ use ratatui_image::{Resize, ResizeEncodeRender, StatefulImage};
 use crate::app::AppState;
 use crate::fs;
 use crate::preview::image::ImagePreview;
+use crate::preview::text::MAX_PREVIEW_BYTES;
 use crate::preview::{MetadataInfo, PreviewContent};
+use crate::ui::theme::Theme;
 
 /// Renders the preview pane for the currently selected entry.
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -21,7 +23,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let all_lines = build_lines(&app.preview);
+    let all_lines = build_lines_with(&app.preview, app.theme, app.preview_text_cap);
     let total = all_lines.len();
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
     let max_scroll = total.saturating_sub(inner_height);
@@ -42,6 +44,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let visible: Vec<Line<'static>> = all_lines.into_iter().skip(scroll).collect();
     frame.render_widget(Paragraph::new(Text::from(visible)).block(block), area);
+}
+
+fn dim(text: impl Into<String>) -> Line<'static> {
+    Line::styled(text.into(), Style::default().fg(Color::DarkGray))
 }
 
 fn render_image(frame: &mut Frame, area: Rect, image: &ImagePreview) {
@@ -67,33 +73,40 @@ fn render_image(frame: &mut Frame, area: Rect, image: &ImagePreview) {
     }
 }
 
-fn dim(text: impl Into<String>) -> Line<'static> {
-    Line::styled(text.into(), Style::default().fg(Color::DarkGray))
+#[allow(dead_code)]
+pub fn build_lines(content: &PreviewContent) -> Vec<Line<'static>> {
+    build_lines_with(content, Theme::default(), MAX_PREVIEW_BYTES)
 }
 
-fn build_lines(content: &PreviewContent) -> Vec<Line<'static>> {
+/// Builds preview lines with the active theme and configured text cap.
+pub fn build_lines_with(
+    content: &PreviewContent,
+    theme: Theme,
+    text_cap: usize,
+) -> Vec<Line<'static>> {
+    let dim_style = Style::default().fg(theme.muted);
     match content {
-        PreviewContent::Empty => vec![dim("No selection")],
-        PreviewContent::Loading => vec![dim("Loading…")],
+        PreviewContent::Empty => vec![Line::styled("No selection", dim_style)],
+        PreviewContent::Loading => vec![Line::styled("Loading…", dim_style)],
         PreviewContent::Error(message) => {
             vec![Line::styled(
                 message.clone(),
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.error),
             )]
         }
         PreviewContent::Metadata(info) => metadata_lines(info),
-        PreviewContent::Image(_) => vec![dim("Image preview")],
+        PreviewContent::Image(_) => vec![Line::styled("Image preview", dim_style)],
         PreviewContent::Directory { entries, truncated } => {
             let mut lines = Vec::with_capacity(entries.len() + usize::from(*truncated));
             if entries.is_empty() {
-                lines.push(dim("(empty)"));
+                lines.push(Line::styled("(empty)", dim_style));
             }
             for entry in entries {
                 if entry.is_dir {
                     lines.push(Line::styled(
                         format!("{}/", entry.name),
                         Style::default()
-                            .fg(Color::Blue)
+                            .fg(theme.directory)
                             .add_modifier(Modifier::BOLD),
                     ));
                 } else {
@@ -101,14 +114,17 @@ fn build_lines(content: &PreviewContent) -> Vec<Line<'static>> {
                 }
             }
             if *truncated {
-                lines.push(dim("(truncated)"));
+                lines.push(Line::styled("(truncated)", dim_style));
             }
             lines
         }
         PreviewContent::Text { lines, truncated } => {
             let mut out = lines.clone();
             if *truncated {
-                out.push(dim("(truncated at 64 KB)"));
+                out.push(Line::styled(
+                    format!("(truncated at {})", fs::format_size(text_cap as u64)),
+                    dim_style,
+                ));
             }
             out
         }

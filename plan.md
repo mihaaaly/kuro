@@ -8,7 +8,7 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–8):**
+**Completed (Milestones 1–10):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
@@ -40,6 +40,28 @@ inside the TUI's terminal.
   two-phase batch rename with rollback; permissions modal (`P`), symlink modal (`L`),
   touch (`T`), batch rename live preview with templates/regex validation (`B`), and
   OSC 52 terminal clipboard path/filename copy (`Y`/`Alt+Y`).
+- Rich terminal previews & viewers: text encoding detection (UTF-8/UTF-16 BOM +
+  heuristic, Latin-1/CP1252 fallback), tab expansion, pager line-number/wrap toggles
+  with search highlighting and configurable preview byte cap; hex viewer with
+  seeked paged reads, byte/string search, cancellation and large-file support;
+  archive browser for zip/tar(+gz/xz/zst)/single-stream compressed files with
+  virtual directories, entry previews, guarded extraction (traversal/symlink/size
+  caps) and bounded worker channels; PDF preview summary plus page rendering via
+  capability-probed `pdftoppm` with `pdftotext`/metadata fallback and bounded page
+  cache; image EXIF/dimension metadata overlay and bounded animated GIF frame
+  stepping; pure-Rust bounded audio/video metadata probing; cache epoch
+  invalidation propagated to image/GIF/PDF/classifier/archive caches.
+- Configuration, themes, keymaps & handler registry: versioned TOML config
+  (`~/.config/kuro/config.toml`, `--config <path>`, `--write-config`) with
+  validation and UI error surfacing; options for hidden files, sort, initial tabs/pane
+  toggles, preview byte/cache caps, trash vs permanent delete, editor override,
+  follow-symlinks behavior, and mouse; remappable browse actions with conflict
+  detection and help overlay generated from active bindings; built-in themes
+  (`default`, `light`, `high-contrast`, `solarized`) with truecolor/256/16-color
+  resolution and role overrides; ordered handler registry matching
+  `FileKind`/extension/MIME/glob to internal viewers or terminal command templates
+  (`{path}`, `{dir}`, `{name}`, `{selected}`, argv or explicit shell) with GUI-opener
+  rejection.
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.

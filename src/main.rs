@@ -1,6 +1,7 @@
 //! kuro — a fast, low-resource terminal file manager.
 
 mod app;
+mod config;
 mod event;
 mod fs;
 mod open;
@@ -21,19 +22,23 @@ use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
 use crate::app::{Action, AppState};
+use crate::config::{CommandSpec, Config};
 use crate::event::AppEvent;
 use crate::fs::dir::DirResult;
 use crate::fs::op_worker::OpEvent;
 use crate::fs::search::SearchUpdate;
 use crate::fs::watcher::{FsChange, FsWatcher};
 use crate::preview::PreviewRegistry;
-use crate::preview::worker::{PreviewWorker, WorkerResult};
+use crate::preview::archive_worker::{ArchiveResult, ArchiveWorker};
+use crate::preview::worker::{PreviewWorker, PreviewWorkerConfig, WorkerResult};
 use crate::signals::SignalHandle;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     start: Option<PathBuf>,
     cwd_file: Option<PathBuf>,
+    config: Option<PathBuf>,
+    write_config: bool,
 }
 
 fn parse_args<I>(args: I) -> io::Result<CliArgs>
@@ -52,6 +57,16 @@ where
                 ));
             };
             parsed.cwd_file = Some(PathBuf::from(value));
+        } else if text == Some("--config") {
+            let Some(value) = iter.next() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--config requires a path",
+                ));
+            };
+            parsed.config = Some(PathBuf::from(value));
+        } else if text == Some("--write-config") {
+            parsed.write_config = true;
         } else if parsed.start.is_none() {
             parsed.start = Some(PathBuf::from(arg));
         } else {
@@ -66,6 +81,25 @@ where
 
 fn main() -> io::Result<()> {
     let cli = parse_args(std::env::args_os().skip(1))?;
+    if cli.write_config {
+        let target = cli
+            .config
+            .clone()
+            .unwrap_or_else(config::default_config_path);
+        match config::write_default_config(&target) {
+            Ok(path) => {
+                println!("Wrote default config to {}", path.display());
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(io::Error::other(err));
+            }
+        }
+    }
+    let (config, config_error) = match Config::load(cli.config.as_deref()) {
+        Ok(config) => (config, None),
+        Err(err) => (Config::default(), Some(format!("config: {err}"))),
+    };
     let start = cli
         .start
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -74,11 +108,14 @@ fn main() -> io::Result<()> {
         ..Default::default()
     })
     .unwrap_or_else(|_| Picker::halfblocks());
-    let mut app = AppState::new(&start);
-    app.set_editor(open::configured_editor());
+    let mut app = AppState::new_with_config(&start, config.clone());
+    if let Some(error) = config_error {
+        app.set_config_error(error);
+    }
+    app.set_editor(config.editor.clone().or_else(open::configured_editor));
     terminal::install_panic_hook();
     let mut terminal = terminal::init_terminal()?;
-    let result = run(&mut terminal, &mut app, picker);
+    let result = run(&mut terminal, &mut app, picker, &config);
     let restore_result = terminal::restore_terminal();
     let write_result = match cli.cwd_file {
         Some(path) => std::fs::write(&path, app.cwd.to_string_lossy().as_bytes()),
@@ -97,11 +134,13 @@ enum Flow {
     RunExecutable(PathBuf),
     SetMouseCapture(bool),
     CopyToClipboard(String),
+    RunCommand(CommandSpec),
 }
 
 struct LoopChannels<'a> {
     input: &'a Receiver<AppEvent>,
     preview: &'a Receiver<WorkerResult>,
+    archive: &'a Receiver<ArchiveResult>,
     directory: &'a Receiver<DirResult>,
     search: &'a Receiver<SearchUpdate>,
     operation: &'a Receiver<OpEvent>,
@@ -109,16 +148,36 @@ struct LoopChannels<'a> {
     signals: &'a SignalHandle,
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io::Result<()> {
+fn run(
+    terminal: &mut DefaultTerminal,
+    app: &mut AppState,
+    picker: Picker,
+    config: &Config,
+) -> io::Result<()> {
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
 
     let mut input = event::spawn_input_thread()?;
     let input_rx = input.receiver().clone();
 
-    let worker = PreviewWorker::spawn(PreviewRegistry::with_picker(picker));
+    let registry = PreviewRegistry::with_picker_and_config(
+        picker.clone(),
+        config.preview.text_max_bytes,
+        config.preview.image_cache_entries,
+    );
+    let worker = PreviewWorker::spawn_with_config(
+        registry,
+        PreviewWorkerConfig {
+            preview_cache_entries: config.preview.cache_entries,
+            pdf_page_cache_pages: config.preview.pdf_cache_pages,
+        },
+    );
     let result_rx = worker.results().clone();
     app.attach_preview_worker(worker);
+    app.attach_archive_worker(ArchiveWorker::spawn(picker));
+    let archive_rx = app
+        .archive_results()
+        .expect("archive worker should be available");
 
     let dir_rx = app
         .directory_results()
@@ -148,7 +207,17 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
     };
 
     let result = main_loop(
-        terminal, app, &input, &input_rx, &result_rx, &dir_rx, &search_rx, &op_rx, &fs_rx, &signals,
+        terminal,
+        app,
+        &input,
+        &input_rx,
+        &result_rx,
+        &archive_rx,
+        &dir_rx,
+        &search_rx,
+        &op_rx,
+        &fs_rx,
+        &signals,
     );
 
     input.shutdown();
@@ -165,6 +234,7 @@ fn main_loop(
     input: &event::InputHandle,
     input_rx: &Receiver<AppEvent>,
     preview_rx: &Receiver<WorkerResult>,
+    archive_rx: &Receiver<ArchiveResult>,
     dir_rx: &Receiver<DirResult>,
     search_rx: &Receiver<SearchUpdate>,
     op_rx: &Receiver<OpEvent>,
@@ -174,6 +244,7 @@ fn main_loop(
     let channels = LoopChannels {
         input: input_rx,
         preview: preview_rx,
+        archive: archive_rx,
         directory: dir_rx,
         search: search_rx,
         operation: op_rx,
@@ -189,9 +260,10 @@ fn main_loop(
             Flow::Continue => {}
             Flow::Quit => return Ok(()),
             Flow::OpenEditor(path) => {
-                if let Err(err) =
-                    suspend_and_run(terminal, app, input, input_rx, || open_in_editor(&path))
-                {
+                let editor = app.editor_command();
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, || {
+                    open_in_editor(&path, editor.as_deref())
+                }) {
                     app.status_error = Some(format!("{}: {err}", path.display()));
                 }
             }
@@ -207,6 +279,14 @@ fn main_loop(
             Flow::SetMouseCapture(enabled) => {
                 if let Err(err) = terminal::set_mouse_capture(enabled) {
                     app.status_error = Some(format!("mouse capture: {err}"));
+                }
+            }
+            Flow::RunCommand(spec) => {
+                let cwd = app.cwd.clone();
+                if let Err(err) =
+                    suspend_and_run(terminal, app, input, input_rx, || run_command(&spec, &cwd))
+                {
+                    app.status_error = Some(format!("handler: {err}"));
                 }
             }
             Flow::CopyToClipboard(text) => match terminal::copy_to_clipboard(&text) {
@@ -250,18 +330,49 @@ fn suspend_and_run(
     action_result
 }
 
-fn open_in_editor(path: &Path) -> io::Result<()> {
-    let editor = crate::open::configured_editor()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "$EDITOR is not set"))?;
+fn open_in_editor(path: &Path, editor: Option<&str>) -> io::Result<()> {
+    let editor =
+        editor.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "editor is not set"))?;
     let mut parts = editor.split_whitespace();
     let program = parts
         .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "$EDITOR is empty"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "editor is empty"))?;
     let status = Command::new(program).args(parts).arg(path).status()?;
     if status.success() {
         Ok(())
     } else {
         Err(io::Error::other(format!("{program} exited with {status}")))
+    }
+}
+
+fn run_command(spec: &CommandSpec, cwd: &Path) -> io::Result<()> {
+    let mut command = match spec {
+        CommandSpec::Argv(argv) => {
+            let Some((program, args)) = argv.split_first() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty handler command",
+                ));
+            };
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+        CommandSpec::Shell(line) => {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(line);
+            command
+        }
+    };
+    let display = match spec {
+        CommandSpec::Argv(argv) => argv.first().cloned().unwrap_or_default(),
+        CommandSpec::Shell(line) => line.clone(),
+    };
+    let status = command.current_dir(cwd).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{display} exited with {status}")))
     }
 }
 
@@ -303,6 +414,14 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
                     return Flow::Continue;
                 }
                 // Stale worker result: ignore without redrawing.
+            },
+            recv(channels.archive) -> message => {
+                if let Ok(result) = message
+                    && app.apply_archive_result(result)
+                {
+                    return Flow::Continue;
+                }
+                // Stale archive result: ignore without redrawing.
             },
             recv(channels.directory) -> message => {
                 if let Ok(result) = message
@@ -362,6 +481,7 @@ fn action_to_flow(action: Action) -> Flow {
         Action::RunExecutable(path) => Flow::RunExecutable(path),
         Action::SetMouseCapture(enabled) => Flow::SetMouseCapture(enabled),
         Action::CopyToClipboard(text) => Flow::CopyToClipboard(text),
+        Action::RunCommand(spec) => Flow::RunCommand(spec),
     }
 }
 
@@ -388,5 +508,20 @@ mod tests {
     fn rejects_missing_cwd_file_value_and_extra_paths() {
         assert!(parse_args(args(&["--cwd-file"])).is_err());
         assert!(parse_args(args(&["a", "b"])).is_err());
+    }
+
+    #[test]
+    fn parses_config_and_write_config_flags() {
+        let parsed = parse_args(args(&[
+            "--config",
+            "/tmp/kuro.toml",
+            "--write-config",
+            "/tmp/start",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.config, Some(PathBuf::from("/tmp/kuro.toml")));
+        assert!(parsed.write_config);
+        assert_eq!(parsed.start, Some(PathBuf::from("/tmp/start")));
+        assert!(parse_args(args(&["--config"])).is_err());
     }
 }

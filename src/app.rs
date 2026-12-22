@@ -10,6 +10,9 @@ use crossbeam_channel::Receiver;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Rect, Size};
 
+use crate::config::{
+    ActionId, CommandSpec, Config, HandlerAction, HandlerRegistry, InternalViewer, KeyMap,
+};
 use crate::fs::dir::{DirResult, DirectoryWorker};
 use crate::fs::op_worker::{ConflictChoice, JournalOp, OpEvent, OpKind, OpResult, OperationWorker};
 use crate::fs::ops::OpProgress;
@@ -18,12 +21,21 @@ use crate::fs::search::{SearchUpdate, SearchWorker};
 use crate::fs::watcher::{FsChange, FsWatcher};
 use crate::fs::{FileEntry, SortConfig, matches_filter};
 use crate::open::{self, FileKind};
+use crate::preview::archive_worker::{ArchiveResult, ArchiveWorker};
+use crate::preview::hex;
 use crate::preview::image;
-use crate::preview::worker::{PreviewResult, PreviewWorker, ViewerRenderResult, WorkerResult};
+use crate::preview::worker::{
+    HexLoadResult, HexSearchResult, PdfRenderResult, PreviewResult, PreviewWorker,
+    ViewerRenderResult, WorkerResult,
+};
 use crate::preview::{MetadataInfo, PreviewContent};
 use crate::ui;
 use crate::ui::modal::{InputPurpose, ModalState, SymlinkFocus};
-use crate::viewer::{ImageViewerState, PagerState, SearchPanelState, View};
+use crate::ui::theme::Theme;
+use crate::viewer::{
+    ArchiveViewerState, HexViewerState, ImageViewerState, PagerState, PdfViewerState,
+    SearchPanelState, View,
+};
 
 /// What the main loop should do after a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +46,7 @@ pub enum Action {
     RunExecutable(PathBuf),
     SetMouseCapture(bool),
     CopyToClipboard(String),
+    RunCommand(CommandSpec),
 }
 
 /// Pending file operation waiting to be pasted into another directory.
@@ -93,6 +106,7 @@ pub struct TabState {
     pub preview_scroll: u16,
     pub preview_target: Option<PathBuf>,
     pub preview_kind: FileKind,
+    pub preview_mime: Option<String>,
     pub history: NavHistory,
     pub filter: Option<String>,
     pub filter_input: Option<String>,
@@ -116,6 +130,7 @@ impl TabState {
             preview_scroll: 0,
             preview_target: None,
             preview_kind: FileKind::Unsupported,
+            preview_mime: None,
             history: NavHistory::default(),
             filter: None,
             filter_input: None,
@@ -224,13 +239,22 @@ pub struct AppState {
     pub clipboard: Option<Clipboard>,
     pub sort: SortConfig,
     pub mouse_enabled: bool,
+    pub config: Config,
+    pub keymap: KeyMap,
+    pub handlers: HandlerRegistry,
+    pub theme: Theme,
+    pub show_parent_pane: bool,
+    pub show_preview_pane: bool,
+    pub preview_text_cap: usize,
     pub views: Vec<View>,
     pub status_message: Option<String>,
+    pub config_error: Option<String>,
     pub active_operation: Option<ActiveOperation>,
     trash_root: Option<PathBuf>,
     editor: Option<String>,
     needs_clear: bool,
     worker: Option<PreviewWorker>,
+    archive_worker: Option<ArchiveWorker>,
     dir_worker: Option<DirectoryWorker>,
     search_worker: Option<SearchWorker>,
     op_worker: Option<OperationWorker>,
@@ -273,28 +297,56 @@ fn env_flag(name: &str) -> bool {
 }
 
 impl AppState {
-    /// Creates state rooted at `start`, falling back to the process working
-    /// directory if `start` cannot be read.
+    /// Creates state rooted at `start` using default configuration.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(start: &Path) -> Self {
-        let dir_worker = DirectoryWorker::spawn();
+        Self::new_with_config(start, Config::default())
+    }
+
+    /// Creates state rooted at `start` applying the supplied configuration.
+    pub fn new_with_config(start: &Path, config: Config) -> Self {
+        let dir_worker = DirectoryWorker::spawn_with_follow_symlinks(config.follow_symlinks);
         let search_worker = SearchWorker::spawn();
         let op_worker = OperationWorker::spawn();
+        let hidden = config.hidden_files;
+        let tab_count = config.layout.tabs.clamp(1, 8);
+        let tabs: Vec<TabState> = (0..tab_count)
+            .map(|index| TabState::new(index as u64 + 1, start, hidden))
+            .collect();
+        let sort = config.sort_config().unwrap_or_default();
+        let keymap = config.keymap().unwrap_or_default();
+        let handlers = config.handlers().unwrap_or_default();
+        let theme = config.theme().unwrap_or_default();
+        let mouse_enabled = config.mouse.unwrap_or_else(|| env_flag("KURO_MOUSE"));
+        let show_parent_pane = config.layout.parent;
+        let show_preview_pane = config.layout.preview;
+        let preview_text_cap = config.preview.text_max_bytes;
+        let next_tab_id = tab_count as u64 + 1;
         let mut app = Self {
-            tabs: vec![TabState::new(1, start, false)],
+            tabs,
             active_tab: 0,
             terminal_width: 80,
             terminal_height: 24,
             modal: None,
             clipboard: None,
-            sort: SortConfig::default(),
-            mouse_enabled: env_flag("KURO_MOUSE"),
+            sort,
+            mouse_enabled,
+            config,
+            keymap,
+            handlers,
+            theme,
+            show_parent_pane,
+            show_preview_pane,
+            preview_text_cap,
             views: vec![View::Browse],
             status_message: None,
+            config_error: None,
             active_operation: None,
             trash_root: None,
             editor: None,
             needs_clear: false,
             worker: None,
+            archive_worker: None,
             dir_worker: Some(dir_worker),
             search_worker: Some(search_worker),
             op_worker: Some(op_worker),
@@ -307,10 +359,10 @@ impl AppState {
             startup_fallback: std::env::current_dir().ok(),
             watcher: None,
             watched_roots: None,
-            next_tab_id: 2,
+            next_tab_id,
             last_click: None,
         };
-        let generation = app.request_directory(start.to_path_buf(), false, None, 0, false);
+        let generation = app.request_directory(start.to_path_buf(), hidden, None, 0, hidden);
         app.startup_generation = Some(generation);
         app
     }
@@ -328,6 +380,13 @@ impl AppState {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_loading_directory(&self) -> bool {
         self.pending_dir.is_some()
+    }
+
+    /// Channel on which archive worker results arrive.
+    pub fn archive_results(&self) -> Option<Receiver<ArchiveResult>> {
+        self.archive_worker
+            .as_ref()
+            .map(|worker| worker.results().clone())
     }
 
     /// Channel on which directory snapshots arrive.
@@ -530,6 +589,9 @@ impl AppState {
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown();
         }
+        if let Some(mut archive_worker) = self.archive_worker.take() {
+            archive_worker.close();
+        }
         if let Some(mut dir_worker) = self.dir_worker.take() {
             dir_worker.shutdown();
         }
@@ -567,6 +629,16 @@ impl AppState {
         self.editor = editor;
     }
 
+    /// Configured editor command (config override or `$EDITOR`).
+    pub fn editor_command(&self) -> Option<String> {
+        self.editor.clone()
+    }
+
+    /// Records a configuration load/validation error to surface in the UI.
+    pub fn set_config_error(&mut self, error: String) {
+        self.config_error = Some(error);
+    }
+
     pub fn is_browsing(&self) -> bool {
         matches!(self.views.last(), Some(View::Browse))
     }
@@ -586,11 +658,22 @@ impl AppState {
         if self.views.len() <= 1 {
             return;
         }
+        if let Some(View::ArchiveViewer(state)) = self.views.last()
+            && state.extracting
+            && let Some(worker) = &self.archive_worker
+        {
+            worker.cancel_extraction();
+        }
         self.views.pop();
         self.needs_clear = true;
         if self.is_browsing() {
             self.request_preview_force();
         }
+    }
+
+    /// Attaches the archive worker used by the archive browser.
+    pub fn attach_archive_worker(&mut self, worker: ArchiveWorker) {
+        self.archive_worker = Some(worker);
     }
 
     /// Attaches the background preview worker and requests a preview for the
@@ -608,10 +691,12 @@ impl AppState {
             return false;
         }
         let kind = result.kind;
+        let mime = result.mime;
         {
             let tab = self.tab_mut();
             tab.preview = result.content;
             tab.preview_kind = kind;
+            tab.preview_mime = mime;
             tab.preview_scroll = 0;
         }
         self.attach_preview_to_pager();
@@ -623,6 +708,132 @@ impl AppState {
         match result {
             WorkerResult::Preview(result) => self.apply_preview_result(result),
             WorkerResult::Viewer(result) => self.apply_viewer_result(*result),
+            WorkerResult::Hex(result) => self.apply_hex_result(*result),
+            WorkerResult::HexSearch(result) => self.apply_hex_search_result(*result),
+            WorkerResult::Pdf(result) => self.apply_pdf_result(*result),
+        }
+    }
+
+    fn apply_hex_result(&mut self, result: HexLoadResult) -> bool {
+        let Some(View::HexViewer(state)) = self.views.last_mut() else {
+            return false;
+        };
+        if result.generation != state.generation || state.path != result.path {
+            return false;
+        }
+        if state.offset != result.offset {
+            return false;
+        }
+        match result.result {
+            Ok(page) => state.apply_page(page),
+            Err(error) => state.set_error(error),
+        }
+        true
+    }
+
+    fn apply_hex_search_result(&mut self, result: HexSearchResult) -> bool {
+        let matched_offset = {
+            let Some(View::HexViewer(state)) = self.views.last_mut() else {
+                return false;
+            };
+            if result.generation != state.generation || state.path != result.path {
+                return false;
+            }
+            match result.result {
+                Ok(found) => state.apply_search_result(found),
+                Err(error) => {
+                    state.search_error(error);
+                    None
+                }
+            }
+        };
+        if let Some(offset) = matched_offset {
+            self.request_hex_load_at(Some(offset));
+        }
+        true
+    }
+
+    fn apply_pdf_result(&mut self, result: PdfRenderResult) -> bool {
+        let Some(View::PdfViewer(state)) = self.views.last_mut() else {
+            return false;
+        };
+        if result.generation != state.generation
+            || state.path != result.path
+            || state.page != result.page
+        {
+            return false;
+        }
+        state.apply_result(result.page_count, result.result);
+        true
+    }
+
+    /// Applies an archive worker message. Returns false for stale results.
+    pub fn apply_archive_result(&mut self, result: ArchiveResult) -> bool {
+        match result {
+            ArchiveResult::List {
+                generation,
+                path,
+                result,
+            } => {
+                let mut preview_needed = false;
+                let handled = {
+                    let Some(View::ArchiveViewer(state)) = self.views.last_mut() else {
+                        return false;
+                    };
+                    if state.generation != generation || state.archive_path != path {
+                        return false;
+                    }
+                    match result {
+                        Ok(listing) => {
+                            state.apply_listing(listing);
+                            preview_needed = true;
+                        }
+                        Err(error) => state.set_error(error),
+                    }
+                    true
+                };
+                if handled && preview_needed {
+                    self.request_archive_preview(false);
+                }
+                handled
+            }
+            ArchiveResult::Preview {
+                generation,
+                archive_path,
+                entry_path,
+                result,
+            } => {
+                let Some(View::ArchiveViewer(state)) = self.views.last_mut() else {
+                    return false;
+                };
+                if state.archive_path != archive_path {
+                    return false;
+                }
+                state.apply_preview(generation, &entry_path, result)
+            }
+            ArchiveResult::Extract {
+                generation,
+                archive_path,
+                entry_path,
+                result,
+            } => {
+                let extracted = {
+                    let Some(View::ArchiveViewer(state)) = self.views.last_mut() else {
+                        return false;
+                    };
+                    if state.archive_path != archive_path {
+                        return false;
+                    }
+                    state.finish_extract(generation, &entry_path, result)
+                };
+                let Some(outcome) = extracted else {
+                    return false;
+                };
+                if outcome.is_ok() {
+                    self.reload_after_external_change();
+                }
+                true
+            }
         }
     }
 
@@ -640,6 +851,8 @@ impl AppState {
         match result.result {
             Ok(image) => {
                 state.pan = image.pan;
+                state.frame = image.frame;
+                state.frame_count = image.frame_count;
                 state.image = Some(image);
                 state.error = None;
             }
@@ -687,6 +900,8 @@ impl AppState {
         self.tab_mut().preview_scroll = self.tab().preview_scroll.min(max_scroll);
 
         let mut viewer_resized = false;
+        let mut hex_resized = false;
+        let mut archive_resized = false;
         let content = crate::ui::viewer::content_area(Rect::new(0, 0, width, height));
         if let Some(view) = self.views.last_mut() {
             match view {
@@ -703,10 +918,40 @@ impl AppState {
                     state.viewport_width = content.width.max(1);
                     state.clamp_scroll();
                 }
+                View::HexViewer(state) => {
+                    let rows = content.height.max(1) as usize;
+                    if state.rows != rows {
+                        state.set_rows(rows);
+                        hex_resized = true;
+                    }
+                }
+                View::ArchiveViewer(state) => {
+                    let viewport = Size::new(width, height);
+                    if state.viewport != viewport {
+                        state.viewport = viewport;
+                        archive_resized = true;
+                    }
+                }
+                View::PdfViewer(state) => {
+                    let viewport = Size::new(content.width, content.height);
+                    if state.viewport != viewport {
+                        state.viewport = viewport;
+                        viewer_resized = true;
+                    }
+                }
             }
         }
+        if hex_resized {
+            self.request_hex_load_at(None);
+        }
+        if archive_resized {
+            self.request_archive_preview(true);
+        }
         if viewer_resized {
-            self.request_viewer_render();
+            match self.views.last() {
+                Some(View::PdfViewer(_)) => self.request_pdf_render(),
+                _ => self.request_viewer_render(),
+            }
         }
         if changed
             && self.is_browsing()
@@ -721,7 +966,12 @@ impl AppState {
 
     fn preview_image_size(&self) -> Size {
         let area = Rect::new(0, 0, self.terminal_width, self.terminal_height);
-        let inner = ui::preview_inner_for(area, self.tabs.len());
+        let inner = ui::preview_inner_for_layout(
+            area,
+            self.tabs.len(),
+            self.show_parent_pane,
+            self.show_preview_pane,
+        );
         Size::new(inner.width.max(1), inner.height.max(1))
     }
 
@@ -740,7 +990,14 @@ impl AppState {
 
     fn preview_inner_height(&self) -> u16 {
         let area = Rect::new(0, 0, self.terminal_width, self.terminal_height);
-        ui::preview_inner_for(area, self.tabs.len()).height.max(1)
+        ui::preview_inner_for_layout(
+            area,
+            self.tabs.len(),
+            self.show_parent_pane,
+            self.show_preview_pane,
+        )
+        .height
+        .max(1)
     }
 
     fn preview_scroll_step(&self) -> u16 {
@@ -1150,9 +1407,16 @@ impl AppState {
             }
             return self.handle_filter_key(key);
         }
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc => {
+        if let Some(action) = self.keymap.action_for(&key) {
+            return self.dispatch_browse_action(action);
+        }
+        Action::Continue
+    }
+
+    fn dispatch_browse_action(&mut self, action: ActionId) -> Action {
+        match action {
+            ActionId::Quit => return Action::Quit,
+            ActionId::Cancel => {
                 let tab = self.tab_mut();
                 if tab.range.is_some() {
                     tab.range = None;
@@ -1162,34 +1426,18 @@ impl AppState {
                     self.clipboard = None;
                 }
             }
-            KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Action::Quit;
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_preview(true);
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_preview(false);
-            }
-            KeyCode::Char('j') | KeyCode::Down => self.select_next(),
-            KeyCode::Char('k') | KeyCode::Up => self.select_previous(),
-            KeyCode::Char('h') => {
+            ActionId::MoveDown => self.select_next(),
+            ActionId::MoveUp => self.select_previous(),
+            ActionId::Parent => {
                 self.leave_to_parent();
             }
-            KeyCode::Left if alt => {
+            ActionId::HistoryBack => {
                 self.history_back();
             }
-            KeyCode::Right if alt => {
+            ActionId::HistoryForward => {
                 self.history_forward();
             }
-            KeyCode::Left => {
-                self.leave_to_parent();
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.enter_selected();
-            }
-            KeyCode::Enter => {
+            ActionId::EnterOrOpen => {
                 if let Some(entry) = self.selected_entry().cloned() {
                     if entry.is_dir {
                         self.enter_selected();
@@ -1198,57 +1446,62 @@ impl AppState {
                     }
                 }
             }
-            KeyCode::Char('g') => self.select_first(),
-            KeyCode::Char('G') => self.select_last(),
-            KeyCode::Char('.') => self.toggle_hidden(),
-            KeyCode::Char('a') => self.start_new_entry(),
-            KeyCode::Char('r') => self.start_rename(),
-            KeyCode::Char('y') if alt => return self.copy_names_action(),
-            KeyCode::Char('y') => self.start_clipboard(false),
-            KeyCode::Char('d') => self.start_clipboard(true),
-            KeyCode::Char('p') => self.paste_clipboard(),
-            KeyCode::Char('c') => self.start_duplicate(),
-            KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.start_delete(true)
+            ActionId::First => self.select_first(),
+            ActionId::Last => self.select_last(),
+            ActionId::ToggleHidden => self.toggle_hidden(),
+            ActionId::NewEntry => self.start_new_entry(),
+            ActionId::Rename => self.start_rename(),
+            ActionId::Copy => self.start_clipboard(false),
+            ActionId::CopyNames => return self.copy_names_action(),
+            ActionId::Cut => self.start_clipboard(true),
+            ActionId::Paste => self.paste_clipboard(),
+            ActionId::Duplicate => self.start_duplicate(),
+            ActionId::Trash => {
+                let permanent = !self.config.delete.use_trash;
+                self.start_delete(permanent);
             }
-            KeyCode::Char('D') => self.start_delete(false),
-            KeyCode::Char('u') => self.start_undo(),
-            KeyCode::Char('U') => self.start_redo(),
-            KeyCode::Char('B') => self.start_batch_rename(),
-            KeyCode::Char('P') => self.start_permissions(),
-            KeyCode::Char('L') => self.start_symlink(),
-            KeyCode::Char('T') => self.start_touch(),
-            KeyCode::Char('Y') => return self.copy_paths_action(),
-            KeyCode::Char('/') => self.start_filter(),
-            KeyCode::Char('n') if self.tab().filter.is_some() => self.select_next(),
-            KeyCode::Char('N') if self.tab().filter.is_some() => self.select_previous(),
-            KeyCode::Char('f') => self.start_search_prompt(),
-            KeyCode::Char('?') => self.push_view(View::Help),
-            KeyCode::Char(':') => self.start_command(),
-            KeyCode::Char('~') => self.jump_home(),
-            KeyCode::Char('t') => self.new_tab(),
-            KeyCode::Char('w') => self.close_tab(),
-            KeyCode::Tab => self.next_tab(),
-            KeyCode::BackTab => self.previous_tab(),
-            KeyCode::Char('[') => {
-                self.history_back();
+            ActionId::DeletePermanent => self.start_delete(true),
+            ActionId::Undo => self.start_undo(),
+            ActionId::Redo => self.start_redo(),
+            ActionId::BatchRename => self.start_batch_rename(),
+            ActionId::Permissions => self.start_permissions(),
+            ActionId::Symlink => self.start_symlink(),
+            ActionId::Touch => self.start_touch(),
+            ActionId::CopyPath => return self.copy_paths_action(),
+            ActionId::Filter => self.start_filter(),
+            ActionId::NextMatch => {
+                if self.tab().filter.is_some() {
+                    self.select_next();
+                }
             }
-            KeyCode::Char(']') => {
-                self.history_forward();
+            ActionId::PreviousMatch => {
+                if self.tab().filter.is_some() {
+                    self.select_previous();
+                }
             }
-            KeyCode::Char('s') => self.cycle_sort_key(),
-            KeyCode::Char('S') => self.toggle_sort_reverse(),
-            KeyCode::Char('o') => self.toggle_sort_dirs_first(),
-            KeyCode::Char(' ') => self.toggle_mark_current(),
-            KeyCode::Char('V') => self.toggle_range_mode(),
-            KeyCode::Char('A') => self.mark_all_visible(),
-            KeyCode::Char('I') => self.invert_marks_visible(),
-            KeyCode::Char('C') => self.clear_marks(),
-            KeyCode::Char('M') => {
+            ActionId::Search => self.start_search_prompt(),
+            ActionId::HexView => self.open_hex_selected(),
+            ActionId::Help => self.push_view(View::Help),
+            ActionId::Command => self.start_command(),
+            ActionId::JumpHome => self.jump_home(),
+            ActionId::NewTab => self.new_tab(),
+            ActionId::CloseTab => self.close_tab(),
+            ActionId::NextTab => self.next_tab(),
+            ActionId::PreviousTab => self.previous_tab(),
+            ActionId::SortKey => self.cycle_sort_key(),
+            ActionId::SortReverse => self.toggle_sort_reverse(),
+            ActionId::SortDirsFirst => self.toggle_sort_dirs_first(),
+            ActionId::ToggleMark => self.toggle_mark_current(),
+            ActionId::RangeSelect => self.toggle_range_mode(),
+            ActionId::MarkAll => self.mark_all_visible(),
+            ActionId::InvertMarks => self.invert_marks_visible(),
+            ActionId::ClearMarks => self.clear_marks(),
+            ActionId::ToggleMouse => {
                 self.mouse_enabled = !self.mouse_enabled;
                 return Action::SetMouseCapture(self.mouse_enabled);
             }
-            _ => {}
+            ActionId::PreviewScrollDown => self.scroll_preview(true),
+            ActionId::PreviewScrollUp => self.scroll_preview(false),
         }
         Action::Continue
     }
@@ -1263,8 +1516,18 @@ impl AppState {
             return Action::Continue;
         }
         let area = Rect::new(0, 0, self.terminal_width, self.terminal_height);
-        let layout = ui::browse_layout(area, self.tabs.len());
-        let inner = ui::current_list_inner(area, self.tabs.len());
+        let layout = ui::browse_layout_with(
+            area,
+            self.tabs.len(),
+            self.show_parent_pane,
+            self.show_preview_pane,
+        );
+        let inner = ui::current_list_inner_with(
+            area,
+            self.tabs.len(),
+            self.show_parent_pane,
+            self.show_preview_pane,
+        );
         let contains = |rect: Rect| {
             mouse.column >= rect.x
                 && mouse.column < rect.x.saturating_add(rect.width)
@@ -1324,11 +1587,26 @@ impl AppState {
     }
 
     fn enter_file(&mut self, entry: &FileEntry) -> Action {
-        let kind = if self.tab().preview_target.as_deref() == Some(entry.path.as_path()) {
-            self.tab().preview_kind
+        let (kind, mime) = if self.tab().preview_target.as_deref() == Some(entry.path.as_path()) {
+            (
+                self.tab().preview_kind,
+                self.tab()
+                    .preview_mime
+                    .clone()
+                    .or_else(|| open::quick_mime(entry)),
+            )
         } else {
-            open::quick_classify(entry)
+            (open::quick_classify(entry), open::quick_mime(entry))
         };
+        if entry.is_dir {
+            self.enter_selected();
+            return Action::Continue;
+        }
+        if !entry.is_special
+            && let Some(handler) = self.handlers.resolve(entry, kind, mime.as_deref()).cloned()
+        {
+            return self.run_handler(entry, kind, handler);
+        }
         match kind {
             FileKind::Dir => {
                 self.enter_selected();
@@ -1350,13 +1628,70 @@ impl AppState {
                 self.start_run_executable(entry);
                 Action::Continue
             }
-            FileKind::Binary
-            | FileKind::Pdf
-            | FileKind::Archive
-            | FileKind::Special
-            | FileKind::Unsupported => {
+            FileKind::Pdf => {
+                self.open_pdf_viewer(entry);
+                Action::Continue
+            }
+            FileKind::Archive => {
+                self.open_archive_viewer(entry);
+                Action::Continue
+            }
+            FileKind::Binary => {
+                self.open_hex_viewer(entry);
+                Action::Continue
+            }
+            FileKind::Audio | FileKind::Video => {
+                self.open_media_overlay(entry, kind);
+                Action::Continue
+            }
+            FileKind::Special | FileKind::Unsupported => {
                 self.open_metadata_overlay(entry, kind);
                 Action::Continue
+            }
+        }
+    }
+
+    fn run_handler(&mut self, entry: &FileEntry, kind: FileKind, handler: HandlerAction) -> Action {
+        match handler {
+            HandlerAction::Internal(viewer) => match viewer {
+                InternalViewer::Image => {
+                    self.open_image_viewer(entry);
+                    Action::Continue
+                }
+                InternalViewer::Pager => {
+                    self.open_pager(entry);
+                    Action::Continue
+                }
+                InternalViewer::Hex => {
+                    self.open_hex_viewer(entry);
+                    Action::Continue
+                }
+                InternalViewer::Archive => {
+                    self.open_archive_viewer(entry);
+                    Action::Continue
+                }
+                InternalViewer::Pdf => {
+                    self.open_pdf_viewer(entry);
+                    Action::Continue
+                }
+                InternalViewer::Metadata => {
+                    self.open_metadata_overlay(entry, kind);
+                    Action::Continue
+                }
+                InternalViewer::Editor => {
+                    if self.editor.is_some() {
+                        Action::OpenEditor(entry.path.clone())
+                    } else {
+                        self.open_pager(entry);
+                        Action::Continue
+                    }
+                }
+            },
+            HandlerAction::Command(spec) => {
+                let selected = self.marked_or_selected_paths();
+                let cwd = self.tab().cwd.clone();
+                let expanded = spec.expand(&entry.path, &selected, &cwd);
+                Action::RunCommand(expanded)
             }
         }
     }
@@ -1389,6 +1724,206 @@ impl AppState {
             images, index, viewport,
         )));
         self.request_viewer_render();
+    }
+
+    fn open_hex_selected(&mut self) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if entry.is_dir || entry.is_special {
+            self.tab_mut().status_error = Some("hex viewer requires a regular file".to_string());
+            return;
+        }
+        self.open_hex_viewer(&entry);
+    }
+
+    fn open_hex_viewer(&mut self, entry: &FileEntry) {
+        let content = crate::ui::viewer::content_area(Rect::new(
+            0,
+            0,
+            self.terminal_width,
+            self.terminal_height,
+        ));
+        let rows = content.height.max(1) as usize;
+        self.push_view(View::HexViewer(HexViewerState::new(
+            entry.path.clone(),
+            entry.name.clone(),
+            rows,
+        )));
+        self.request_hex_load_at(None);
+    }
+
+    fn open_pdf_viewer(&mut self, entry: &FileEntry) {
+        let content = crate::ui::viewer::content_area(Rect::new(
+            0,
+            0,
+            self.terminal_width,
+            self.terminal_height,
+        ));
+        let viewport = Size::new(content.width, content.height);
+        self.push_view(View::PdfViewer(PdfViewerState::new(
+            entry.path.clone(),
+            entry.name.clone(),
+            viewport,
+        )));
+        self.request_pdf_render();
+    }
+
+    fn open_archive_viewer(&mut self, entry: &FileEntry) {
+        let viewport = Size::new(self.terminal_width, self.terminal_height);
+        let dest_dir = self.tab().cwd.clone();
+        self.push_view(View::ArchiveViewer(ArchiveViewerState::new(
+            entry.path.clone(),
+            entry.name.clone(),
+            dest_dir,
+            viewport,
+        )));
+        self.request_archive_list();
+    }
+
+    fn request_hex_load_at(&mut self, offset: Option<u64>) {
+        let request = {
+            let Some(View::HexViewer(state)) = self.views.last_mut() else {
+                return;
+            };
+            if let Some(offset) = offset {
+                state.offset = offset - (offset % hex::HEX_BYTES_PER_ROW as u64);
+            }
+            if state.file_size > 0 {
+                let max_offset = ((state.file_size - 1) / hex::HEX_BYTES_PER_ROW as u64)
+                    * hex::HEX_BYTES_PER_ROW as u64;
+                state.offset = state.offset.min(max_offset);
+            }
+            state.loading = true;
+            state.error = None;
+            (state.path.clone(), state.offset, state.rows)
+        };
+        let Some(worker) = self.worker.as_ref() else {
+            if let Some(View::HexViewer(state)) = self.views.last_mut() {
+                state.set_error("preview worker is not available".to_string());
+            }
+            return;
+        };
+        let generation = worker.request_hex_page(&request.0, request.1, request.2);
+        if let Some(View::HexViewer(state)) = self.views.last_mut() {
+            state.generation = generation;
+        }
+    }
+
+    fn request_hex_search(&mut self, needle: Vec<u8>, start: u64) {
+        let Some(path) = self.views.last().and_then(|view| match view {
+            View::HexViewer(state) => Some(state.path.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(worker) = self.worker.as_ref() else {
+            if let Some(View::HexViewer(state)) = self.views.last_mut() {
+                state.search_error("preview worker is not available".to_string());
+            }
+            return;
+        };
+        let generation = worker.request_hex_search(&path, &needle, start);
+        if let Some(View::HexViewer(state)) = self.views.last_mut() {
+            state.generation = generation;
+            if let Some(search) = &mut state.search {
+                search.searching = true;
+            }
+        }
+    }
+
+    fn request_pdf_render(&mut self) {
+        let request = {
+            let Some(View::PdfViewer(state)) = self.views.last_mut() else {
+                return;
+            };
+            state.loading = true;
+            state.error = None;
+            (state.path.clone(), state.page, state.render_params())
+        };
+        let Some(worker) = self.worker.as_ref() else {
+            if let Some(View::PdfViewer(state)) = self.views.last_mut() {
+                state.loading = false;
+                state.error = Some("preview worker is not available".to_string());
+            }
+            return;
+        };
+        let generation = worker.request_pdf_page(&request.0, request.1, request.2);
+        if let Some(View::PdfViewer(state)) = self.views.last_mut() {
+            state.generation = generation;
+        }
+    }
+
+    fn request_archive_list(&mut self) {
+        let Some(archive_path) = self.views.last().and_then(|view| match view {
+            View::ArchiveViewer(state) => Some(state.archive_path.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(worker) = self.archive_worker.as_ref() else {
+            if let Some(View::ArchiveViewer(state)) = self.views.last_mut() {
+                state.set_error("archive worker is not available".to_string());
+            }
+            return;
+        };
+        let generation = worker.request_list(&archive_path);
+        if let Some(View::ArchiveViewer(state)) = self.views.last_mut() {
+            state.generation = generation;
+            state.loading = true;
+            state.error = None;
+        }
+    }
+
+    fn request_archive_preview(&mut self, force: bool) {
+        let request = {
+            let Some(View::ArchiveViewer(state)) = self.views.last_mut() else {
+                return;
+            };
+            let node = state.previewable_selected().cloned();
+            let target = node.as_ref().map(|node| node.path.clone());
+            if !force
+                && target.is_some()
+                && state.preview_target == target
+                && !matches!(
+                    state.preview,
+                    PreviewContent::Loading | PreviewContent::Empty
+                )
+            {
+                return;
+            }
+            match target {
+                Some(entry_path) => {
+                    let image_size = crate::ui::viewer::archive_preview_inner(state.viewport);
+                    state.preview_target = Some(entry_path.clone());
+                    state.preview = PreviewContent::Loading;
+                    state.preview_loading = true;
+                    Some((state.archive_path.clone(), entry_path, image_size))
+                }
+                None => {
+                    state.preview_target = None;
+                    state.preview = PreviewContent::Empty;
+                    state.preview_loading = false;
+                    state.preview_generation = 0;
+                    None
+                }
+            }
+        };
+        let Some((archive_path, entry_path, image_size)) = request else {
+            return;
+        };
+        let Some(worker) = self.archive_worker.as_ref() else {
+            if let Some(View::ArchiveViewer(state)) = self.views.last_mut() {
+                state.preview =
+                    PreviewContent::Error("archive worker is not available".to_string());
+                state.preview_loading = false;
+            }
+            return;
+        };
+        let generation = worker.request_preview(&archive_path, &entry_path, image_size);
+        if let Some(View::ArchiveViewer(state)) = self.views.last_mut() {
+            state.preview_generation = generation;
+        }
     }
 
     fn open_pager(&mut self, entry: &FileEntry) {
@@ -1426,17 +1961,32 @@ impl AppState {
         });
     }
 
+    fn open_media_overlay(&mut self, entry: &FileEntry, kind: FileKind) {
+        let note = if self.tab().preview_target.as_deref() == Some(entry.path.as_path())
+            && let PreviewContent::Text { lines, .. } = &self.tab().preview
+        {
+            lines
+                .iter()
+                .map(crate::viewer::line_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            format!(
+                "{} — metadata is probed in the terminal preview on the background worker.",
+                kind.label()
+            )
+        };
+        self.modal = Some(ModalState::Metadata {
+            info: MetadataInfo::from_entry(entry, kind.label()),
+            note,
+        });
+    }
+
     fn open_metadata_overlay(&mut self, entry: &FileEntry, kind: FileKind) {
         let note = match kind {
-            FileKind::Binary => {
-                "Binary file — hex viewer planned for Milestone 9. Preview stays in the terminal."
-            }
-            FileKind::Pdf => {
-                "PDF — built-in terminal PDF viewer planned for Milestone 9. Preview stays in the terminal."
-            }
-            FileKind::Archive => {
-                "Archive — built-in terminal archive browser planned for Milestone 9. Preview stays in the terminal."
-            }
+            FileKind::Binary => "Binary file — press Enter or x to open the hex viewer.",
+            FileKind::Pdf => "PDF — press Enter to open the terminal PDF viewer.",
+            FileKind::Archive => "Archive — press Enter to browse/extract in the terminal.",
             FileKind::Special => {
                 "Special file (FIFO, socket, or device) — content previews are skipped for safety."
             }
@@ -1471,6 +2021,9 @@ impl AppState {
         match self.views.last() {
             Some(View::ImageViewer(_)) => self.handle_image_viewer_key(key),
             Some(View::Pager(_)) => self.handle_pager_key(key),
+            Some(View::HexViewer(_)) => self.handle_hex_viewer_key(key),
+            Some(View::ArchiveViewer(_)) => self.handle_archive_viewer_key(key),
+            Some(View::PdfViewer(_)) => self.handle_pdf_viewer_key(key),
             Some(View::Search(_)) => self.handle_search_key(key),
             Some(View::Help) => {
                 self.pop_view();
@@ -1560,6 +2113,13 @@ impl AppState {
                 }
                 KeyCode::Char('n') if state.next_image() => effect = Effect::Render,
                 KeyCode::Char('p') if state.previous_image() => effect = Effect::Render,
+                KeyCode::Char('.') | KeyCode::Char('>') if state.next_frame() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char(',') | KeyCode::Char('<') if state.previous_frame() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('i') => state.toggle_metadata(),
                 KeyCode::Left | KeyCode::Char('h') if state.pan_by(1, 0) => {
                     effect = Effect::Render;
                 }
@@ -1650,11 +2210,278 @@ impl AppState {
                 KeyCode::Char('N') => {
                     state.jump_match(false);
                 }
+                KeyCode::Char('#') => {
+                    state.toggle_line_numbers();
+                }
+                KeyCode::Char('w') => {
+                    state.toggle_wrap();
+                }
                 _ => {}
             }
         }
         if close {
             self.pop_view();
+        }
+        Action::Continue
+    }
+
+    fn handle_hex_viewer_key(&mut self, key: KeyEvent) -> Action {
+        enum Effect {
+            None,
+            Close,
+            Load,
+        }
+        let mut effect = Effect::None;
+        let mut search_request: Option<(Vec<u8>, u64)> = None;
+        {
+            let Some(View::HexViewer(state)) = self.views.last_mut() else {
+                return Action::Continue;
+            };
+            if state.search_input.is_some() {
+                match key.code {
+                    KeyCode::Esc => state.cancel_search_input(),
+                    KeyCode::Enter => {
+                        search_request = state.submit_search();
+                    }
+                    KeyCode::Backspace => state.pop_search_char(),
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.clear_search_input();
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        state.push_search_char(c);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => effect = Effect::Close,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if state.scroll_rows(1) {
+                            effect = Effect::Load;
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        if state.scroll_rows(-1) {
+                            effect = Effect::Load;
+                        }
+                    }
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        if state.scroll_page(true) {
+                            effect = Effect::Load;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if state.scroll_page(false) {
+                            effect = Effect::Load;
+                        }
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => {
+                        if state.go_top() {
+                            effect = Effect::Load;
+                        }
+                    }
+                    KeyCode::Char('G') | KeyCode::End => {
+                        if state.go_bottom() {
+                            effect = Effect::Load;
+                        }
+                    }
+                    KeyCode::Char('/') => state.start_search(),
+                    KeyCode::Char('n') => {
+                        search_request = state.repeat_search();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match effect {
+            Effect::None => {}
+            Effect::Close => self.pop_view(),
+            Effect::Load => self.request_hex_load_at(None),
+        }
+        if let Some((needle, start)) = search_request {
+            self.request_hex_search(needle, start);
+        }
+        Action::Continue
+    }
+
+    fn handle_archive_viewer_key(&mut self, key: KeyEvent) -> Action {
+        enum Effect {
+            None,
+            Close,
+            Preview,
+            Extract,
+        }
+        let mut effect = Effect::None;
+        {
+            let Some(View::ArchiveViewer(state)) = self.views.last_mut() else {
+                return Action::Continue;
+            };
+            if state.extracting {
+                if key.code == KeyCode::Esc
+                    && let Some(worker) = &self.archive_worker
+                {
+                    worker.cancel_extraction();
+                    state.status = Some("Cancelling extraction…".to_string());
+                }
+                return Action::Continue;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => effect = Effect::Close,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if state.move_selection(1) {
+                        effect = Effect::Preview;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if state.move_selection(-1) {
+                        effect = Effect::Preview;
+                    }
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    if state.select_first() {
+                        effect = Effect::Preview;
+                    }
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    if state.select_last() {
+                        effect = Effect::Preview;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                    if state.enter_selected() || state.previewable_selected().is_some() {
+                        effect = Effect::Preview;
+                    }
+                }
+                KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Left if state.go_parent() => {
+                    effect = Effect::Preview;
+                }
+                KeyCode::Char('e') | KeyCode::Char('x') if state.selected_node().is_some() => {
+                    effect = Effect::Extract;
+                }
+                _ => {}
+            }
+        }
+        match effect {
+            Effect::None => {}
+            Effect::Close => self.pop_view(),
+            Effect::Preview => self.request_archive_preview(false),
+            Effect::Extract => self.start_archive_extraction(),
+        }
+        Action::Continue
+    }
+
+    fn start_archive_extraction(&mut self) {
+        let request = {
+            let Some(View::ArchiveViewer(state)) = self.views.last_mut() else {
+                return;
+            };
+            let Some(node) = state.selected_node().cloned() else {
+                return;
+            };
+            if node.is_symlink {
+                state.status = Some("Refusing to extract a symbolic link entry".to_string());
+                return;
+            }
+            state.extracting = true;
+            state.status = Some(format!("Extracting {}…", node.path));
+            (
+                state.archive_path.clone(),
+                node.path,
+                state.dest_dir.clone(),
+            )
+        };
+        let Some(worker) = self.archive_worker.as_ref() else {
+            if let Some(View::ArchiveViewer(state)) = self.views.last_mut() {
+                state.extracting = false;
+                state.status = Some("archive worker is not available".to_string());
+            }
+            return;
+        };
+        let generation = worker.request_extract(&request.0, &request.1, &request.2);
+        if let Some(View::ArchiveViewer(state)) = self.views.last_mut() {
+            state.extract_generation = generation;
+        }
+    }
+
+    fn handle_pdf_viewer_key(&mut self, key: KeyEvent) -> Action {
+        enum Effect {
+            None,
+            Close,
+            Render,
+            Scroll,
+        }
+        let mut effect = Effect::None;
+        {
+            let Some(View::PdfViewer(state)) = self.views.last_mut() else {
+                return Action::Continue;
+            };
+            let has_image = state.image.is_some();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => effect = Effect::Close,
+                KeyCode::Char('n') | KeyCode::Right | KeyCode::PageDown if state.next_page() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('p') | KeyCode::Left | KeyCode::PageUp if state.previous_page() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('g') | KeyCode::Home if state.first_page() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('G') | KeyCode::End if state.last_page() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') if state.zoom_in() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('-') | KeyCode::Char('_') if state.zoom_out() => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('0') if state.zoom_fit() => effect = Effect::Render,
+                KeyCode::Char('1') if state.zoom_100() => effect = Effect::Render,
+                KeyCode::Char('r') => {
+                    state.rotate_clockwise();
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('R') => {
+                    state.rotate_counterclockwise();
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if has_image {
+                        if state.pan_by(0, -1) {
+                            effect = Effect::Render;
+                        }
+                    } else {
+                        state.scroll_text(1, state.viewport.height as usize);
+                        effect = Effect::Scroll;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if has_image {
+                        if state.pan_by(0, 1) {
+                            effect = Effect::Render;
+                        }
+                    } else {
+                        state.scroll_text(-1, state.viewport.height as usize);
+                        effect = Effect::Scroll;
+                    }
+                }
+                KeyCode::Char('h') if has_image && state.pan_by(1, 0) => {
+                    effect = Effect::Render;
+                }
+                KeyCode::Char('l') if has_image && state.pan_by(-1, 0) => {
+                    effect = Effect::Render;
+                }
+                _ => {}
+            }
+        }
+        match effect {
+            Effect::None | Effect::Scroll => {}
+            Effect::Close => self.pop_view(),
+            Effect::Render => self.request_pdf_render(),
         }
         Action::Continue
     }
@@ -2297,6 +3124,9 @@ impl AppState {
         if let Some(worker) = &self.worker {
             worker.invalidate_all();
         }
+        if let Some(worker) = &self.archive_worker {
+            worker.invalidate_all();
+        }
         let desired = self.selected_entry().map(|entry| entry.name.clone());
         let (cwd, show_hidden, selected) = {
             let tab = self.tab();
@@ -2436,6 +3266,9 @@ impl AppState {
         if let Some(worker) = &self.worker {
             worker.invalidate_all();
         }
+        if let Some(worker) = &self.archive_worker {
+            worker.invalidate_all();
+        }
         if self.dir_worker.is_none() {
             return;
         }
@@ -2569,6 +3402,7 @@ impl AppState {
             tab.preview_target = target_path;
             tab.preview_scroll = 0;
             tab.preview_kind = kind;
+            tab.preview_mime = None;
         }
         let Some(worker) = self.worker.as_ref() else {
             return;
@@ -2828,6 +3662,7 @@ mod tests {
             generation: 4,
             content: PreviewContent::Error("stale".to_string()),
             kind: FileKind::Binary,
+            mime: None,
         };
         assert!(!app.apply_preview_result(stale));
         assert!(matches!(app.preview, PreviewContent::Loading));
@@ -2836,6 +3671,7 @@ mod tests {
             generation: 5,
             content: PreviewContent::Error("fresh".to_string()),
             kind: FileKind::Text,
+            mime: None,
         };
         assert!(app.apply_preview_result(fresh));
         assert!(matches!(&app.preview, PreviewContent::Error(msg) if msg == "fresh"));
@@ -2924,36 +3760,29 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_binary_or_pdf_shows_terminal_metadata_overlay() {
+    fn enter_on_binary_and_pdf_opens_builtin_viewers() {
         let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("data.bin"), b"\0binary").unwrap();
+        fs::write(tmp.path().join("data.bin"), b"\0binary data").unwrap();
         fs::write(tmp.path().join("doc.pdf"), b"%PDF-1.7\n").unwrap();
         let mut app = settled_app(tmp.path());
 
         app.select_first(); // data.bin
         app.preview_kind = FileKind::Binary;
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
-        match &app.modal {
-            Some(ModalState::Metadata { info, note }) => {
-                assert_eq!(info.kind, "Binary file");
-                assert!(note.contains("terminal"));
-            }
-            other => panic!("expected metadata modal, got {other:?}"),
-        }
+        assert!(matches!(app.views.last(), Some(View::HexViewer(_))));
         app.handle_key(key(KeyCode::Esc));
-        assert!(app.modal.is_none());
+        assert!(app.is_browsing());
 
         app.select_next(); // doc.pdf
         app.preview_kind = FileKind::Pdf;
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
-        match &app.modal {
-            Some(ModalState::Metadata { info, note }) => {
-                assert_eq!(info.kind, FileKind::Pdf.label());
-                assert!(note.contains("PDF"));
-                assert!(note.contains("terminal"));
-            }
-            other => panic!("expected metadata modal, got {other:?}"),
-        }
+        assert!(matches!(app.views.last(), Some(View::PdfViewer(_))));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.is_browsing());
+
+        // `x` opens the hex viewer on any regular file.
+        assert_eq!(app.handle_key(key(KeyCode::Char('x'))), Action::Continue);
+        assert!(matches!(app.views.last(), Some(View::HexViewer(_))));
     }
 
     #[test]
@@ -4062,5 +4891,299 @@ mod tests {
         settle(&mut app);
         assert!(!tmp.path().join("moved.txt").exists());
         assert!(tmp.path().join("dest/moved.txt").is_file());
+    }
+
+    #[test]
+    fn hex_viewer_loads_pages_and_searches_through_worker() {
+        let tmp = TempDir::new().unwrap();
+        let mut data = vec![b'a'; 64];
+        data[40..46].copy_from_slice(b"needle");
+        fs::write(tmp.path().join("data.bin"), &data).unwrap();
+        let mut app = settled_app(tmp.path());
+        let worker = PreviewWorker::spawn(PreviewRegistry::new());
+        let results = worker.results().clone();
+        app.attach_preview_worker(worker);
+        app.select_first();
+        app.preview_kind = FileKind::Binary;
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        assert!(matches!(app.views.last(), Some(View::HexViewer(_))));
+        wait_for_hex_page(&mut app, &results, 0);
+        match app.views.last() {
+            Some(View::HexViewer(state)) => {
+                assert_eq!(state.file_size, 64);
+                assert_eq!(state.bytes.len(), 64);
+            }
+            _ => panic!("expected hex viewer"),
+        }
+
+        assert_eq!(app.handle_key(key(KeyCode::Char('j'))), Action::Continue);
+        wait_for_hex_page(&mut app, &results, 16);
+        assert_eq!(app.handle_key(key(KeyCode::Char('/'))), Action::Continue);
+        type_text(&mut app, "needle");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = results.recv_timeout(remaining).expect("worker result");
+            app.apply_worker_result(result);
+            if matches!(
+                app.views.last(),
+                Some(View::HexViewer(state))
+                    if state.highlight == Some(40) && !state.loading && state.offset == 32
+            ) {
+                break;
+            }
+        }
+    }
+
+    fn wait_for_hex_page(
+        app: &mut AppState,
+        results: &Receiver<WorkerResult>,
+        expected_offset: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                app.views.last(),
+                Some(View::HexViewer(state))
+                    if state.offset == expected_offset && !state.loading && state.error.is_none()
+            ) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = results.recv_timeout(remaining).expect("worker result");
+            app.apply_worker_result(result);
+        }
+    }
+
+    #[test]
+    fn pdf_viewer_applies_fallback_text_and_page_results() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("doc.pdf");
+        fs::write(&path, b"%PDF-1.7\n").unwrap();
+        let mut app = settled_app(tmp.path());
+        app.select_first();
+        app.preview_kind = FileKind::Pdf;
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        assert!(matches!(app.views.last(), Some(View::PdfViewer(_))));
+        let generation = match app.views.last() {
+            Some(View::PdfViewer(state)) => state.generation,
+            _ => unreachable!(),
+        };
+        let result = WorkerResult::Pdf(Box::new(PdfRenderResult {
+            generation,
+            path: path.clone(),
+            page: 0,
+            page_count: 2,
+            result: Ok(crate::preview::pdf::PdfPageContent::Text {
+                lines: vec![ratatui::text::Line::raw("page one text")],
+                truncated: false,
+            }),
+        }));
+        assert!(app.apply_worker_result(result));
+        match app.views.last() {
+            Some(View::PdfViewer(state)) => {
+                assert_eq!(state.page_count, 2);
+                assert!(state.text.is_some());
+            }
+            _ => panic!("expected pdf viewer"),
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Char('n'))), Action::Continue);
+        match app.views.last() {
+            Some(View::PdfViewer(state)) => assert_eq!(state.page, 1),
+            _ => panic!("expected pdf viewer"),
+        }
+    }
+
+    #[test]
+    fn archive_viewer_browses_previews_and_extracts_entries() {
+        let tmp = TempDir::new().unwrap();
+        let archive_path = tmp.path().join("sample.zip");
+        {
+            use std::io::Write;
+            let file = fs::File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("hello.txt", options).unwrap();
+            writer.write_all(b"hello archive").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut app = settled_app(tmp.path());
+        app.attach_archive_worker(ArchiveWorker::spawn(
+            ratatui_image::picker::Picker::halfblocks(),
+        ));
+        let archive_rx = app.archive_results().unwrap();
+        app.select_first();
+        app.preview_kind = FileKind::Archive;
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        assert!(matches!(app.views.last(), Some(View::ArchiveViewer(_))));
+        wait_for_archive_result(&mut app, &archive_rx);
+        loop {
+            match app.views.last() {
+                Some(View::ArchiveViewer(state))
+                    if !state.loading && state.nodes.len() == 1 && !state.preview_loading =>
+                {
+                    assert_eq!(state.nodes[0].name, "hello.txt");
+                    break;
+                }
+                _ => wait_for_archive_result(&mut app, &archive_rx),
+            }
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Char('e'))), Action::Continue);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = archive_rx.recv_timeout(remaining).expect("archive result");
+            app.apply_archive_result(result);
+            if !matches!(
+                app.views.last(),
+                Some(View::ArchiveViewer(state)) if state.extracting
+            ) {
+                break;
+            }
+        }
+        assert_eq!(
+            fs::read(tmp.path().join("hello.txt")).unwrap(),
+            b"hello archive"
+        );
+        settle(&mut app);
+    }
+
+    fn wait_for_archive_result(app: &mut AppState, rx: &Receiver<ArchiveResult>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let result = rx.recv_timeout(remaining).expect("archive result");
+        app.apply_archive_result(result);
+    }
+    fn settled_app_with_config(path: &Path, config: Config) -> AppState {
+        let mut app = AppState::new_with_config(path, config);
+        settle(&mut app);
+        app
+    }
+
+    #[test]
+    fn config_applies_hidden_sort_mouse_tabs_layout_and_keymap() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(".hidden"), b"secret").unwrap();
+        fs::write(tmp.path().join("a.txt"), b"1").unwrap();
+        fs::write(tmp.path().join("b.txt"), b"22").unwrap();
+        let config = Config::parse(
+            r#"
+            hidden_files = true
+            mouse = true
+
+            [sort]
+            key = "size"
+            reverse = true
+            dirs_first = false
+
+            [layout]
+            tabs = 2
+            preview = false
+            parent = false
+
+            [keybindings]
+            move_down = "z"
+            "#,
+        )
+        .unwrap();
+        let mut app = settled_app_with_config(tmp.path(), config);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.mouse_enabled);
+        assert!(app.show_hidden);
+        assert!(!app.show_preview_pane);
+        assert!(!app.show_parent_pane);
+        assert_eq!(app.sort.key, crate::fs::SortKey::Size);
+        assert!(app.sort.reverse);
+        assert!(!app.sort.dirs_first);
+        assert!(app.entries.iter().any(|entry| entry.name == ".hidden"));
+        assert_eq!(
+            app.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![".hidden", "b.txt", "a.txt"]
+        );
+
+        let before = app.selected;
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.selected, (before + 1) % app.entries.len());
+        // The old default binding was replaced.
+        let before = app.selected;
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected, before);
+    }
+
+    #[test]
+    fn configured_handlers_dispatch_to_internal_and_terminal_commands() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("note.log"), b"log").unwrap();
+        fs::write(tmp.path().join("file.txt"), b"text").unwrap();
+        let config = Config::parse(
+            r#"
+            [[handlers]]
+            glob = "*.log"
+            viewer = "pager"
+
+            [[handlers]]
+            extension = "txt"
+            command = ["echo", "{name}"]
+            "#,
+        )
+        .unwrap();
+        let mut app = settled_app_with_config(tmp.path(), config);
+        let log_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "note.log")
+            .unwrap();
+        app.selected = log_index;
+        app.preview_target = None;
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        assert!(matches!(app.views.last(), Some(View::Pager(_))));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.is_browsing());
+
+        let txt_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "file.txt")
+            .unwrap();
+        app.selected = txt_index;
+        app.preview_target = None;
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::RunCommand(CommandSpec::Argv(vec![
+                "echo".to_string(),
+                "file.txt".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn config_can_choose_permanent_delete_by_default() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"x").unwrap();
+        let config = Config::parse("[delete]\nuse_trash = false").unwrap();
+        let mut app = settled_app_with_config(tmp.path(), config);
+        app.handle_key(key(KeyCode::Char('D')));
+        assert!(matches!(
+            app.modal,
+            Some(ModalState::ConfirmDelete {
+                permanent: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn config_error_survives_successful_directory_listing() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = AppState::new(tmp.path());
+        app.set_config_error("config: invalid theme".to_string());
+        settle(&mut app);
+        assert!(app.status_error.is_none());
+        assert_eq!(app.config_error.as_deref(), Some("config: invalid theme"));
     }
 }

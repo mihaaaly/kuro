@@ -6,16 +6,25 @@ edition = "2024"
 [dependencies]
 crossbeam-channel = "0.5.17"
 crossterm = "0.29.0"
+encoding_rs = "0.8.44"
+flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 infer = "0.22.0"
+kamadak-exif = "0.6.2"
 libc = "0.2.192"
 lru = "0.19.2"
 notify = "9.0.1"
 ratatui = "0.30.2"
 ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
 signal-hook = "0.4.6"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+tar = "0.4.47"
+toml = "1.2.3"
+xz2 = "0.1.7"
+zip = { version = "9.10.1", default-features = false, features = ["deflate", "deflate-flate2", "bzip2", "zstd", "xz", "lzma"] }
+zstd = "0.14.5"
 
 [dev-dependencies]
 tempfile = "3.27.0"

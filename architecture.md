@@ -122,10 +122,11 @@ src/
 │   ├── mod.rs              # Previewer trait, registry, PreviewContent
 │   ├── worker.rs           # Generation cancellation, bounded channels, LRU caches
 │   ├── text.rs             # Text/encoding/highlight (64 KB cap, 8 KB sniff)
-│   ├── image.rs            # Image decode/resize + viewer protocol prep
-│   ├── hex.rs              # Hex/binary viewer
+│   ├── image.rs            # Image decode/resize, GIF frames, EXIF metadata
+│   ├── hex.rs              # Hex/binary paged reads and bounded byte search
 │   ├── archive.rs          # Archive listing/preview/extract with guards
-│   ├── pdf.rs              # PDF page rendering/text fallback
+│   ├── archive_worker.rs   # Coalesced archive listing/preview + extract worker
+│   ├── pdf.rs              # PDF page rendering/text fallback + bounded page cache
 │   ├── media.rs            # Audio/video metadata probing
 │   └── dir.rs              # Directory preview
 └── ui/

@@ -1,12 +1,17 @@
 //! Image previewer: decodes and resizes images on the worker thread.
 
 use std::fmt;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgba, RgbaImage,
+};
 use lru::LruCache;
 use ratatui::layout::Size;
 use ratatui_image::picker::Picker;
@@ -22,6 +27,16 @@ pub const SUPPORTED_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"
 
 /// Maximum number of decoded source images kept in memory.
 pub const IMAGE_CACHE_CAPACITY: usize = 8;
+/// Maximum number of animated GIF files whose frames are cached.
+pub const GIF_CACHE_CAPACITY: usize = 2;
+/// Maximum frames decoded per animated GIF.
+pub const MAX_GIF_FRAMES: usize = 64;
+/// Maximum total decoded pixels across all frames of one GIF.
+pub const MAX_GIF_PIXELS: u64 = 64_000_000;
+/// Maximum bytes accepted for an in-memory archive image entry.
+pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes scanned for EXIF metadata (bounds TIFF parsing).
+const MAX_EXIF_SCAN_BYTES: usize = 1024 * 1024;
 
 /// Hard pixel-dimension cap protecting against decompression bombs.
 pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
@@ -104,6 +119,18 @@ pub struct ViewerRenderParams {
     /// Image offset from centered, in screen pixels (positive moves the
     /// image right/down).
     pub pan: (i32, i32),
+    /// Zero-based animated GIF frame index (ignored for static images).
+    pub frame: usize,
+}
+
+/// Image details shown in the viewer metadata overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageMetadata {
+    pub path: PathBuf,
+    pub format: String,
+    pub file_size: u64,
+    pub image_size: (u32, u32),
+    pub exif: Vec<(String, String)>,
 }
 
 /// A pre-encoded fullscreen viewer frame.
@@ -119,6 +146,12 @@ pub struct ViewerImage {
     pub image_size: (u32, u32),
     /// Viewport dimensions in terminal pixels.
     pub viewport_pixels: (u32, u32),
+    /// Frame index actually rendered.
+    pub frame: usize,
+    /// Total frames available in the animation (1 for static images).
+    pub frame_count: usize,
+    /// File/dimension/EXIF details for the metadata overlay.
+    pub metadata: Option<ImageMetadata>,
 }
 
 impl fmt::Debug for ViewerImage {
@@ -130,43 +163,104 @@ impl fmt::Debug for ViewerImage {
             .field("scale", &self.scale)
             .field("image_size", &self.image_size)
             .field("viewport_pixels", &self.viewport_pixels)
+            .field("frame", &self.frame)
+            .field("frame_count", &self.frame_count)
             .finish_non_exhaustive()
     }
+}
+
+struct GifFrames {
+    frames: Vec<Arc<DynamicImage>>,
 }
 
 /// Decodes supported image files and prepares them for rendering.
 pub struct ImagePreviewer {
     picker: Picker,
-    decoded: Mutex<LruCache<(PathBuf, u8), Arc<DynamicImage>>>,
+    decoded: Mutex<LruCache<(PathBuf, u8, usize), Arc<DynamicImage>>>,
+    gif_frames: Mutex<LruCache<PathBuf, Arc<GifFrames>>>,
+    metadata: Mutex<LruCache<PathBuf, Arc<ImageMetadata>>>,
 }
 
 impl ImagePreviewer {
     pub fn new(picker: Picker) -> Self {
+        Self::with_cache_capacity(picker, IMAGE_CACHE_CAPACITY)
+    }
+
+    /// Creates an image previewer with a bounded decoded-image cache size.
+    pub fn with_cache_capacity(picker: Picker, cache_capacity: usize) -> Self {
+        let capacity = cache_capacity.clamp(1, 64);
         Self {
             picker,
             decoded: Mutex::new(LruCache::new(
-                std::num::NonZeroUsize::new(IMAGE_CACHE_CAPACITY)
-                    .expect("image cache capacity is non-zero"),
+                std::num::NonZeroUsize::new(capacity).expect("image cache capacity is non-zero"),
+            )),
+            gif_frames: Mutex::new(LruCache::new(
+                std::num::NonZeroUsize::new(GIF_CACHE_CAPACITY)
+                    .expect("gif cache capacity is non-zero"),
+            )),
+            metadata: Mutex::new(LruCache::new(
+                std::num::NonZeroUsize::new(capacity).expect("metadata cache capacity is non-zero"),
             )),
         }
     }
 
-    /// Drops cached decoded/rotated source images.
+    /// Drops cached decoded/rotated source images, GIF frames, and metadata.
     pub fn clear_decoded(&self) {
-        let mut cache = self
-            .decoded
+        self.decoded
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.gif_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     fn cached_decode(&self, path: &Path) -> Result<Arc<DynamicImage>, String> {
-        self.cached_decoded(path, 0)
+        self.cached_decoded(path, 0, 0)
     }
 
-    fn cached_decoded(&self, path: &Path, rotation: u8) -> Result<Arc<DynamicImage>, String> {
+    fn gif_frames_for(&self, path: &Path) -> Result<Option<Arc<GifFrames>>, String> {
+        if !is_gif_path(path) {
+            return Ok(None);
+        }
+        {
+            let mut cache = self
+                .gif_frames
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(frames) = cache.get(path) {
+                return Ok(Some(Arc::clone(frames)));
+            }
+        }
+        let frames = Arc::new(decode_gif_frames(path)?);
+        let mut cache = self
+            .gif_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.put(path.to_path_buf(), Arc::clone(&frames));
+        Ok(Some(frames))
+    }
+
+    fn cached_decoded(
+        &self,
+        path: &Path,
+        rotation: u8,
+        frame: usize,
+    ) -> Result<Arc<DynamicImage>, String> {
         let quarter_turns = rotation % 4;
-        let key = (path.to_path_buf(), quarter_turns);
+        let gif = self.gif_frames_for(path)?;
+        let frame_count = gif.as_ref().map(|gif| gif.frames.len()).unwrap_or(1);
+        let frame = if frame_count == 0 {
+            0
+        } else {
+            frame % frame_count
+        };
+        let key = (path.to_path_buf(), quarter_turns, frame);
         {
             let mut cache = self
                 .decoded
@@ -176,17 +270,26 @@ impl ImagePreviewer {
                 return Ok(Arc::clone(image));
             }
         }
-        let image = if quarter_turns == 0 {
+        let base = if let Some(gif) = gif {
+            Arc::clone(
+                gif.frames
+                    .get(frame)
+                    .ok_or_else(|| "GIF has no decodable frames".to_string())?,
+            )
+        } else if quarter_turns == 0 {
             Arc::new(decode_image(path)?)
         } else {
-            let base = self.cached_decoded(path, 0)?;
-            let rotated = match quarter_turns {
+            Arc::clone(&self.cached_decoded(path, 0, 0)?)
+        };
+        let image = if quarter_turns == 0 {
+            base
+        } else {
+            Arc::new(match quarter_turns {
                 1 => base.rotate90(),
                 2 => base.rotate180(),
                 3 => base.rotate270(),
                 _ => unreachable!("rotation is modulo 4"),
-            };
-            Arc::new(rotated)
+            })
         };
         let mut cache = self
             .decoded
@@ -196,16 +299,60 @@ impl ImagePreviewer {
         Ok(image)
     }
 
+    fn metadata_for(&self, path: &Path, source_size: (u32, u32)) -> Option<Arc<ImageMetadata>> {
+        {
+            let cache = self
+                .metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(info) = cache.peek(path) {
+                return Some(Arc::clone(info));
+            }
+        }
+        let info = Arc::new(probe_image_metadata(path, source_size)?);
+        let mut cache = self
+            .metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.put(path.to_path_buf(), Arc::clone(&info));
+        Some(info)
+    }
+
     /// Renders a fullscreen viewer frame on the worker thread.
     pub fn render_viewer(
         &self,
         path: &Path,
         params: &ViewerRenderParams,
     ) -> Result<ViewerImage, String> {
+        let gif_count = if is_gif_path(path) {
+            self.gif_frames_for(path)?
+                .map(|gif| gif.frames.len())
+                .unwrap_or(0)
+        } else {
+            1
+        };
+        let frame_count = gif_count.max(1);
+        let frame = params.frame % frame_count;
+        let source = self.cached_decoded(path, params.rotation % 4, frame)?;
+        let metadata = self.metadata_for(path, (source.width().max(1), source.height().max(1)));
+        let mut rendered = self.render_viewer_dynamic(path, source, params)?;
+        rendered.frame = frame;
+        rendered.frame_count = frame_count;
+        rendered.metadata = metadata.map(|info| (*info).clone());
+        Ok(rendered)
+    }
+
+    /// Renders an already-decoded image (used by PDF pages and archive
+    /// previews) with the same fit/zoom/pan pipeline as local images.
+    pub fn render_viewer_dynamic(
+        &self,
+        label: &Path,
+        source: Arc<DynamicImage>,
+        params: &ViewerRenderParams,
+    ) -> Result<ViewerImage, String> {
         if params.viewport.width == 0 || params.viewport.height == 0 {
             return Err("image viewport is empty".to_string());
         }
-        let source = self.cached_decoded(path, params.rotation % 4)?;
         let font = self.picker.font_size();
         let font_w = u32::from(font.width.max(1));
         let font_h = u32::from(font.height.max(1));
@@ -240,16 +387,19 @@ impl ImagePreviewer {
         let target = protocol.size_for(resize.clone(), params.viewport);
         protocol.resize_encode(&resize, target);
         if let Some(Err(err)) = protocol.last_encoding_result() {
-            return Err(format!("{}: {err}", path.display()));
+            return Err(format!("{}: {err}", label.display()));
         }
         Ok(ViewerImage {
-            path: path.to_path_buf(),
+            path: label.to_path_buf(),
             protocol,
             viewport: params.viewport,
             pan: effective_pan,
             scale,
             image_size: (source_w, source_h),
             viewport_pixels: (viewport_w, viewport_h),
+            frame: params.frame,
+            frame_count: 1,
+            metadata: None,
         })
     }
 }
@@ -275,35 +425,59 @@ impl Previewer for ImagePreviewer {
             Err(err) => return PreviewContent::Error(format!("{}: {err}", entry.path.display())),
         };
 
-        let mut protocol = self.picker.new_resize_protocol(image.as_ref().clone());
         let area = if ctx.image_size.width == 0 || ctx.image_size.height == 0 {
             DEFAULT_IMAGE_SIZE
         } else {
             ctx.image_size
         };
-        let resize = Resize::Fit(None);
-        let target = protocol.size_for(resize.clone(), area);
-        protocol.resize_encode(&resize, target);
-        match protocol.last_encoding_result() {
-            Some(Ok(())) => {}
-            Some(Err(err)) => {
-                return PreviewContent::Error(format!("{}: {err}", entry.path.display()));
-            }
-            None => {}
+        match encode_preview(
+            &self.picker,
+            entry.path.clone(),
+            image.as_ref().clone(),
+            area,
+        ) {
+            Ok(preview) => PreviewContent::Image(preview),
+            Err(err) => PreviewContent::Error(format!("{}: {err}", entry.path.display())),
         }
-        PreviewContent::Image(ImagePreview::new(entry.path.clone(), protocol, target))
     }
 }
 
-fn decode_image(path: &Path) -> Result<DynamicImage, String> {
-    let metadata = std::fs::metadata(path).map_err(|err| err.to_string())?;
-    if !metadata.is_file() {
-        return Err("not a regular file".to_string());
+/// Encodes an in-memory image as a pane preview for `area`.
+pub fn encode_preview(
+    picker: &Picker,
+    path: PathBuf,
+    image: DynamicImage,
+    area: Size,
+) -> Result<ImagePreview, String> {
+    let mut protocol = picker.new_resize_protocol(image);
+    let resize = Resize::Fit(None);
+    let target = protocol.size_for(resize.clone(), area);
+    protocol.resize_encode(&resize, target);
+    match protocol.last_encoding_result() {
+        Some(Ok(())) | None => Ok(ImagePreview::new(path, protocol, target)),
+        Some(Err(err)) => Err(err.to_string()),
     }
-    let mut reader = ImageReader::open(path)
-        .map_err(|err| err.to_string())?
-        .with_guessed_format()
-        .map_err(|err| err.to_string())?;
+}
+
+/// Decodes an in-memory image with the same bomb limits as file decoding.
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("embedded image exceeds size limit".to_string());
+    }
+    let format = image::guess_format(bytes).map_err(|err| err.to_string())?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+    ) {
+        return Err(format!("unsupported embedded image format: {format:?}"));
+    }
+    let reader = ImageReader::with_format(Cursor::new(bytes), format);
+    decode_reader(reader)
+}
+
+fn decode_reader<R: std::io::BufRead + std::io::Seek>(
+    mut reader: ImageReader<R>,
+) -> Result<DynamicImage, String> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
@@ -314,6 +488,109 @@ fn decode_image(path: &Path) -> Result<DynamicImage, String> {
     let mut image = DynamicImage::from_decoder(decoder).map_err(|err| err.to_string())?;
     image.apply_orientation(orientation);
     Ok(image)
+}
+
+fn is_gif_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
+
+fn decode_gif_frames(path: &Path) -> Result<GifFrames, String> {
+    let metadata = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let decoder = GifDecoder::new(BufReader::new(file)).map_err(|err| err.to_string())?;
+    let mut frames = Vec::new();
+    let mut pixels = 0u64;
+    for frame in decoder.into_frames().take(MAX_GIF_FRAMES) {
+        let frame = frame.map_err(|err| err.to_string())?;
+        let buffer = frame.into_buffer();
+        let width = u64::from(buffer.width());
+        let height = u64::from(buffer.height());
+        if width > u64::from(MAX_IMAGE_DIMENSION)
+            || height > u64::from(MAX_IMAGE_DIMENSION)
+            || width.saturating_mul(height) > MAX_IMAGE_ALLOC / 4
+        {
+            return Err("GIF frame exceeds size limits".to_string());
+        }
+        let frame_pixels = width.saturating_mul(height);
+        if !frames.is_empty() && pixels.saturating_add(frame_pixels) > MAX_GIF_PIXELS {
+            break;
+        }
+        pixels = pixels.saturating_add(frame_pixels);
+        frames.push(Arc::new(DynamicImage::ImageRgba8(buffer)));
+    }
+    if frames.is_empty() {
+        return Err("GIF has no decodable frames".to_string());
+    }
+    Ok(GifFrames { frames })
+}
+
+/// Reads EXIF and file-level image metadata on the worker thread.
+pub fn probe_image_metadata(path: &Path, source_size: (u32, u32)) -> Option<ImageMetadata> {
+    let file_size = std::fs::metadata(path).ok()?.len();
+    let format = image_format_label(path);
+    let mut exif_fields = Vec::new();
+    if let Ok(file) = File::open(path) {
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_EXIF_SCAN_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        {
+            let reader = exif::Reader::new();
+            let mut cursor = Cursor::new(bytes);
+            if let Ok(exif) = reader.read_from_container(&mut cursor) {
+                for (tag, label) in [
+                    (exif::Tag::Make, "Camera make"),
+                    (exif::Tag::Model, "Camera model"),
+                    (exif::Tag::LensModel, "Lens"),
+                    (exif::Tag::DateTimeOriginal, "Taken"),
+                    (exif::Tag::ExposureTime, "Exposure"),
+                    (exif::Tag::FNumber, "Aperture"),
+                    (exif::Tag::PhotographicSensitivity, "ISO"),
+                    (exif::Tag::FocalLength, "Focal length"),
+                    (exif::Tag::Orientation, "EXIF orientation"),
+                ] {
+                    if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
+                        let value = field.display_value().with_unit(&exif).to_string();
+                        if !value.is_empty() {
+                            exif_fields.push((label.to_string(), value));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(ImageMetadata {
+        path: path.to_path_buf(),
+        format,
+        file_size,
+        image_size: source_size,
+        exif: exif_fields,
+    })
+}
+
+fn image_format_label(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "Image".to_string())
+}
+
+fn decode_image(path: &Path) -> Result<DynamicImage, String> {
+    let metadata = std::fs::metadata(path).map_err(|err| err.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let reader = ImageReader::open(path)
+        .map_err(|err| err.to_string())?
+        .with_guessed_format()
+        .map_err(|err| err.to_string())?;
+    decode_reader(reader)
 }
 
 /// Crops, scales, and pans `source` into a viewport-sized output image.
@@ -502,6 +779,57 @@ mod tests {
     }
 
     #[test]
+    fn animated_gif_frames_render_and_step_with_bounds() {
+        use image::Frame;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("anim.gif");
+        let file = File::create(&path).unwrap();
+        let mut encoder = image::codecs::gif::GifEncoder::new(file);
+        for color in [
+            image::Rgba([255, 0, 0, 255]),
+            image::Rgba([0, 255, 0, 255]),
+            image::Rgba([0, 0, 255, 255]),
+        ] {
+            let frame = image::RgbaImage::from_pixel(4, 4, color);
+            encoder.encode_frame(Frame::new(frame)).unwrap();
+        }
+        drop(encoder);
+
+        let previewer = ImagePreviewer::default();
+        let params = ViewerRenderParams {
+            viewport: Size::new(20, 10),
+            rotation: 0,
+            zoom: ZoomMode::Fit,
+            pan: (0, 0),
+            frame: 0,
+        };
+        let first = previewer.render_viewer(&path, &params).unwrap();
+        assert_eq!(first.frame, 0);
+        assert_eq!(first.frame_count, 3);
+        assert!(first.metadata.is_some());
+        let last = previewer
+            .render_viewer(&path, &ViewerRenderParams { frame: 2, ..params })
+            .unwrap();
+        assert_eq!(last.frame, 2);
+        let wrapped = previewer
+            .render_viewer(&path, &ViewerRenderParams { frame: 5, ..params })
+            .unwrap();
+        assert_eq!(wrapped.frame, 2);
+    }
+
+    #[test]
+    fn probes_image_metadata_fields() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("pixel.png");
+        let image = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
+        DynamicImage::ImageRgba8(image).save(&path).unwrap();
+        let info = probe_image_metadata(&path, (4, 2)).unwrap();
+        assert_eq!(info.format, "PNG");
+        assert_eq!(info.image_size, (4, 2));
+        assert_eq!(info.file_size, std::fs::metadata(&path).unwrap().len());
+    }
+
+    #[test]
     fn render_viewer_rotates_and_pans_off_ui_thread() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("wide.png");
@@ -514,6 +842,7 @@ mod tests {
             rotation: 1,
             zoom: ZoomMode::Fit,
             pan: (0, 0),
+            frame: 0,
         };
         let rendered = previewer.render_viewer(&path, &params).unwrap();
         assert_eq!(rendered.image_size, (4, 8));

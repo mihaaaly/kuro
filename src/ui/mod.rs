@@ -5,6 +5,7 @@ pub mod help;
 pub mod list;
 pub mod modal;
 pub mod preview;
+pub mod theme;
 pub mod viewer;
 
 use std::collections::HashSet;
@@ -33,6 +34,16 @@ pub struct BrowseLayout {
 /// responsive columns, and the one-line status bar. Narrow terminals drop
 /// the parent column first and the preview column below 50 columns.
 pub fn browse_layout(area: Rect, tab_count: usize) -> BrowseLayout {
+    browse_layout_with(area, tab_count, true, true)
+}
+
+/// Like [`browse_layout`], honoring configured parent/preview pane toggles.
+pub fn browse_layout_with(
+    area: Rect,
+    tab_count: usize,
+    show_parent: bool,
+    show_preview: bool,
+) -> BrowseLayout {
     let mut top = area.y;
     let mut height = area.height;
     let mut tab_bar = None;
@@ -51,21 +62,31 @@ pub fn browse_layout(area: Rect, tab_count: usize) -> BrowseLayout {
         status_height,
     );
 
-    let (parent, current, preview) = if main_area.width >= 90 {
-        let [parent, current, preview] = Layout::horizontal([
-            Constraint::Percentage(25),
-            Constraint::Percentage(35),
-            Constraint::Percentage(40),
-        ])
-        .areas(main_area);
-        (Some(parent), current, Some(preview))
-    } else if main_area.width >= 50 {
-        let [current, preview] =
-            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .areas(main_area);
-        (None, current, Some(preview))
-    } else {
-        (None, main_area, None)
+    let want_parent = show_parent && main_area.width >= 90;
+    let want_preview = show_preview && main_area.width >= 50;
+    let (parent, current, preview) = match (want_parent, want_preview) {
+        (true, true) => {
+            let [parent, current, preview] = Layout::horizontal([
+                Constraint::Percentage(25),
+                Constraint::Percentage(35),
+                Constraint::Percentage(40),
+            ])
+            .areas(main_area);
+            (Some(parent), current, Some(preview))
+        }
+        (true, false) => {
+            let [parent, current] =
+                Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
+                    .areas(main_area);
+            (Some(parent), current, None)
+        }
+        (false, true) => {
+            let [current, preview] =
+                Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+                    .areas(main_area);
+            (None, current, Some(preview))
+        }
+        (false, false) => (None, main_area, None),
     };
 
     BrowseLayout {
@@ -85,9 +106,25 @@ pub fn preview_inner_area(terminal_area: Rect) -> Rect {
 }
 
 /// Inner area of the preview pane for the current tab count.
+#[allow(dead_code)]
 pub fn preview_inner_for(terminal_area: Rect, tab_count: usize) -> Rect {
     let layout = browse_layout(terminal_area, tab_count);
     preview_inner(layout)
+}
+
+/// Inner preview area honoring configured pane toggles.
+pub fn preview_inner_for_layout(
+    terminal_area: Rect,
+    tab_count: usize,
+    show_parent: bool,
+    show_preview: bool,
+) -> Rect {
+    preview_inner(browse_layout_with(
+        terminal_area,
+        tab_count,
+        show_parent,
+        show_preview,
+    ))
 }
 
 fn preview_inner(layout: BrowseLayout) -> Rect {
@@ -103,8 +140,25 @@ fn preview_inner(layout: BrowseLayout) -> Rect {
 }
 
 /// Inner area of the current-directory list, used for mouse hit-testing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn current_list_inner(terminal_area: Rect, tab_count: usize) -> Rect {
     let area = browse_layout(terminal_area, tab_count).current;
+    Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    )
+}
+
+/// Inner current-list area honoring configured pane toggles.
+pub fn current_list_inner_with(
+    terminal_area: Rect,
+    tab_count: usize,
+    show_parent: bool,
+    show_preview: bool,
+) -> Rect {
+    let area = browse_layout_with(terminal_area, tab_count, show_parent, show_preview).current;
     Rect::new(
         area.x.saturating_add(1),
         area.y.saturating_add(1),
@@ -145,12 +199,18 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
         viewer::render(frame, app);
     }
     if let Some(modal) = &app.modal {
-        modal::render(frame, modal);
+        modal::render(frame, modal, app.theme);
     }
 }
 
 fn render_browse(frame: &mut Frame, app: &AppState) {
-    let layout = browse_layout(frame.area(), app.tabs.len());
+    let layout = browse_layout_with(
+        frame.area(),
+        app.tabs.len(),
+        app.show_parent_pane,
+        app.show_preview_pane,
+    );
+    let theme = app.theme;
     if let Some(tab_bar) = layout.tab_bar {
         render_tab_bar(frame, tab_bar, app);
     }
@@ -168,6 +228,7 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
                 filter: None,
                 empty_text: "(empty)",
             },
+            theme,
         );
     }
     let current_selected = if app.entries.is_empty() {
@@ -192,6 +253,7 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
             filter: app.filter.as_deref(),
             empty_text,
         },
+        theme,
     );
     if let Some(preview_area) = layout.preview {
         preview::render(frame, preview_area, app);
@@ -209,13 +271,14 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| tab.cwd.display().to_string());
         let text = format!(" {}:{label} ", index + 1);
+        let theme = app.theme;
         let style = if index == app.active_tab {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme.tab_active_fg)
+                .bg(theme.tab_active_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(theme.status_fg)
         };
         spans.push(Span::styled(text, style));
     }
@@ -223,11 +286,12 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+    let theme = app.theme;
     let mut spans = Vec::new();
-    if let Some(error) = &app.status_error {
+    if let Some(error) = app.status_error.as_ref().or(app.config_error.as_ref()) {
         spans.push(Span::styled(
             format!(" {error} "),
-            Style::default().fg(Color::White).bg(Color::Red),
+            Style::default().fg(Color::White).bg(theme.error),
         ));
         spans.push(Span::raw(" "));
     }
@@ -251,8 +315,8 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::styled(
             text,
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(theme.on_accent)
+                .bg(theme.warning)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
@@ -261,7 +325,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::styled(
             format!(" {message} "),
             Style::default()
-                .fg(Color::Green)
+                .fg(theme.success)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
@@ -270,8 +334,8 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::styled(
             format!(" /{input}█ "),
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(theme.on_accent)
+                .bg(theme.warning)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
@@ -298,9 +362,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     if !app.marks.is_empty() {
         spans.push(Span::styled(
             format!(" │ {} marked", app.marks.len()),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.mark).add_modifier(Modifier::BOLD),
         ));
     }
     if let Some(clipboard) = &app.clipboard {
@@ -379,5 +441,20 @@ mod tests {
             breadcrumb(Path::new("/home/user/kuro")),
             "/home › user › kuro"
         );
+    }
+    #[test]
+    fn configured_pane_toggles_hide_parent_and_preview() {
+        let no_preview = browse_layout_with(Rect::new(0, 0, 120, 30), 1, true, false);
+        assert!(no_preview.parent.is_some());
+        assert!(no_preview.preview.is_none());
+
+        let no_parent = browse_layout_with(Rect::new(0, 0, 120, 30), 1, false, true);
+        assert!(no_parent.parent.is_none());
+        assert!(no_parent.preview.is_some());
+
+        let current_only = browse_layout_with(Rect::new(0, 0, 120, 30), 1, false, false);
+        assert!(current_only.parent.is_none());
+        assert!(current_only.preview.is_none());
+        assert_eq!(current_only.current.width, 120);
     }
 }

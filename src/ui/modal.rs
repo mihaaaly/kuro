@@ -12,6 +12,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::fs;
 use crate::preview::MetadataInfo;
+use crate::ui::theme::Theme;
 
 /// What an input modal is collecting text for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +81,7 @@ pub enum ModalState {
 }
 
 /// Renders the active modal centered over the main UI.
-pub fn render(frame: &mut Frame, modal: &ModalState) {
+pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme) {
     let area = frame.area();
     let (title, lines) = match modal {
         ModalState::Input { purpose, value } => match purpose {
@@ -91,12 +92,12 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     Line::styled(
                         format!("{value}\u{2588}"),
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::styled(
                         "Enter confirm · Esc cancel",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.muted),
                     ),
                 ],
             ),
@@ -107,12 +108,12 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     Line::styled(
                         format!("{value}\u{2588}"),
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::styled(
                         "Enter confirm · Esc cancel · Ctrl+U clear",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.muted),
                     ),
                 ],
             ),
@@ -123,12 +124,12 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     Line::styled(
                         format!(":{value}\u{2588}"),
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::styled(
                         "Enter confirm · Esc cancel · Ctrl+U clear",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.muted),
                     ),
                 ],
             ),
@@ -139,12 +140,12 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     Line::styled(
                         format!("{value}\u{2588}"),
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::styled(
                         "Enter search · Esc cancel",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.muted),
                     ),
                 ],
             ),
@@ -170,12 +171,16 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                 Line::styled(
                     action,
                     Style::default()
-                        .fg(if *permanent { Color::Red } else { Color::Reset })
+                        .fg(if *permanent {
+                            theme.error
+                        } else {
+                            Color::Reset
+                        })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::styled(
                     "y confirm · n / Esc cancel",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.muted),
                 ),
             ];
             if *has_dir {
@@ -187,7 +192,7 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                         } else {
                             "All contents move to trash recursively."
                         },
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme.warning),
                     ),
                 );
             }
@@ -209,11 +214,11 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                 ),
                 Line::styled(
                     "The TUI will be suspended while it runs.",
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 ),
                 Line::styled(
                     "y confirm · n / Esc cancel",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.muted),
                 ),
             ],
         ),
@@ -223,29 +228,30 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
             } else {
                 fs::format_size(info.size)
             };
-            (
-                "File details",
-                vec![
-                    Line::styled(
-                        info.name.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Line::raw(""),
-                    Line::raw(format!("Type: {}", info.kind)),
-                    Line::raw(format!("Size: {size}")),
-                    Line::raw(format!(
-                        "Permissions: {}",
-                        fs::format_permissions(info.mode)
-                    )),
-                    Line::raw(format!("Path: {}", info.path.display())),
-                    Line::raw(""),
-                    Line::styled(note.clone(), Style::default().fg(Color::Yellow)),
-                    Line::styled(
-                        "Esc / q / Enter close",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ],
-            )
+            let mut lines = vec![
+                Line::styled(
+                    info.name.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(""),
+                Line::raw(format!("Type: {}", info.kind)),
+                Line::raw(format!("Size: {size}")),
+                Line::raw(format!(
+                    "Permissions: {}",
+                    fs::format_permissions(info.mode)
+                )),
+                Line::raw(format!("Path: {}", info.path.display())),
+                Line::raw(""),
+            ];
+            lines
+                .extend(note.lines().map(|line| {
+                    Line::styled(line.to_string(), Style::default().fg(theme.warning))
+                }));
+            lines.push(Line::styled(
+                "Esc / q / Enter close",
+                Style::default().fg(theme.muted),
+            ));
+            ("File details", lines)
         }
         ModalState::Conflict { source, dest } => (
             "Destination already exists",
@@ -254,13 +260,13 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                 Line::styled(
                     format!("Destination: {}", dest.display()),
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme.warning)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::raw(""),
                 Line::raw("s skip · o overwrite · r rename"),
                 Line::raw("S skip all · O overwrite all · R rename all"),
-                Line::styled("Esc cancel operation", Style::default().fg(Color::DarkGray)),
+                Line::styled("Esc cancel operation", Style::default().fg(theme.muted)),
             ],
         ),
         ModalState::Permissions {
@@ -277,15 +283,18 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
             if let Some(mode) = parsed {
                 lines.push(Line::styled(
                     format!("Preview: {} ({:04o})", fs::format_permissions(mode), mode),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(theme.accent),
                 ));
             }
             if let Some(error) = error {
-                lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+                lines.push(Line::styled(
+                    error.clone(),
+                    Style::default().fg(theme.error),
+                ));
             }
             lines.push(Line::styled(
                 "Enter apply · Esc cancel",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
             ));
             ("Change permissions", lines)
         }
@@ -299,7 +308,7 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     Line::styled(
                         format!("{value}\u{2588}"),
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
                     )
                 } else {
@@ -315,7 +324,7 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                     field_style(*focus == SymlinkFocus::Name, name),
                     Line::styled(
                         "Tab switch field · Enter create · Esc cancel",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme.muted),
                     ),
                 ],
             )
@@ -331,17 +340,20 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
                 Line::styled(
                     format!("{expression}\u{2588}"),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::raw(""),
             ];
             if let Some(error) = error {
-                lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+                lines.push(Line::styled(
+                    error.clone(),
+                    Style::default().fg(theme.error),
+                ));
             } else if preview.is_empty() {
                 lines.push(Line::styled(
                     "(no changes yet)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.muted),
                 ));
             } else {
                 for line in preview {
@@ -350,7 +362,7 @@ pub fn render(frame: &mut Frame, modal: &ModalState) {
             }
             lines.push(Line::styled(
                 "Enter apply · Esc cancel · Ctrl+U clear",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
             ));
             ("Batch rename (marked entries)", lines)
         }

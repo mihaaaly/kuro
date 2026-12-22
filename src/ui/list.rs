@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::fs::FileEntry;
+use crate::ui::theme::Theme;
 
 /// Extra decorations rendered alongside a listing.
 pub struct ListDecor<'a> {
@@ -56,7 +57,12 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn highlight_name(name: &str, query: Option<&str>, base: Style) -> Vec<Span<'static>> {
+fn highlight_name(
+    name: &str,
+    query: Option<&str>,
+    base: Style,
+    match_color: Color,
+) -> Vec<Span<'static>> {
     let Some(query) = query.filter(|query| !query.is_empty()) else {
         return vec![Span::styled(name.to_string(), base)];
     };
@@ -67,7 +73,7 @@ fn highlight_name(name: &str, query: Option<&str>, base: Style) -> Vec<Span<'sta
     if lower_name.len() != name.len() || lower_query.is_empty() {
         return vec![Span::styled(name.to_string(), base)];
     }
-    let match_style = base.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let match_style = base.fg(match_color).add_modifier(Modifier::BOLD);
     let mut spans = Vec::new();
     let mut cursor = 0;
     while let Some(found) = lower_name[cursor..].find(&lower_query) {
@@ -90,7 +96,14 @@ fn highlight_name(name: &str, query: Option<&str>, base: Style) -> Vec<Span<'sta
 
 /// Renders a bordered directory listing with optional marking, filtering and
 /// a highlighted row.
-pub fn render(frame: &mut Frame, area: Rect, title: &str, entries: &[FileEntry], decor: ListDecor) {
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    entries: &[FileEntry],
+    decor: ListDecor,
+    theme: Theme,
+) {
     let selected = decor.selected;
     let height = inner_height(area);
     let width = inner_width(area);
@@ -117,7 +130,7 @@ pub fn render(frame: &mut Frame, area: Rect, title: &str, entries: &[FileEntry],
         frame.render_widget(
             Paragraph::new(Span::styled(
                 decor.empty_text.to_string(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
             ))
             .block(block),
             area,
@@ -132,19 +145,22 @@ pub fn render(frame: &mut Frame, area: Rect, title: &str, entries: &[FileEntry],
             let marked = decor.marks.contains(&entry.path);
             let base_style = if entry.is_dir {
                 Style::default()
-                    .fg(Color::Blue)
+                    .fg(theme.directory)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
             let mut spans = vec![Span::styled(
                 if marked { "● " } else { "  " }.to_string(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.mark).add_modifier(Modifier::BOLD),
             )];
             let name = truncate_with_ellipsis(&entry.name, text_width.saturating_sub(1));
-            spans.extend(highlight_name(&name, decor.filter, base_style));
+            spans.extend(highlight_name(
+                &name,
+                decor.filter,
+                base_style,
+                theme.match_highlight,
+            ));
             if entry.is_dir {
                 spans.push(Span::styled("/".to_string(), base_style));
             }
@@ -192,7 +208,12 @@ mod tests {
 
     #[test]
     fn highlights_case_insensitive_matches() {
-        let spans = highlight_name("Report-final.TXT", Some("final"), Style::default());
+        let spans = highlight_name(
+            "Report-final.TXT",
+            Some("final"),
+            Style::default(),
+            Color::Yellow,
+        );
         let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
         assert_eq!(text, "Report-final.TXT");
         assert!(spans.iter().any(|span| {
