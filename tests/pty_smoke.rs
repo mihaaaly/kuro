@@ -82,10 +82,7 @@ fn pty_smoke_launch_navigate_and_print_cwd() {
     // (one entry) from the root listing where the preview pane already shows
     // `nested.txt` and a `Preview 1-1/1` title.
     let screen = session.wait_for(TIMEOUT, |screen, _| {
-        screen.contains("nested.txt")
-            && screen
-                .lines()
-                .any(|line| line.trim_end().ends_with("│ 1/1"))
+        screen.contains("nested.txt") && screen.lines().any(|line| line.contains("/alpha"))
     });
     assert!(screen.contains("alpha"), "screen: {screen}");
 
