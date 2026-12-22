@@ -268,12 +268,13 @@ impl PtySession {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        // TIOCSWINSZ on the master sends SIGWINCH to the terminal's foreground
+        // process group; sending an extra signal races crossterm's resize handling.
         set_winsize(self.master.as_raw_fd(), cols, rows);
         self.parser.set_size(
             NonZeroU16::new(rows.max(1)).unwrap(),
             NonZeroU16::new(cols.max(1)).unwrap(),
         );
-        self.signal(libc::SIGWINCH);
     }
 
     pub fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {

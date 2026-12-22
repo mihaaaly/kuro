@@ -30,17 +30,16 @@ pub fn default_trash_root() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("HOME is not set; cannot locate trash"))?;
     #[cfg(target_os = "macos")]
-    {
-        return Ok(home.join(".Trash"));
-    }
+    let root = home.join(".Trash");
     #[cfg(not(target_os = "macos"))]
-    {
+    let root = {
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
-        Ok(data_home.join("Trash"))
-    }
+        data_home.join("Trash")
+    };
+    Ok(root)
 }
 
 /// Moves `path` into the desktop trash.
