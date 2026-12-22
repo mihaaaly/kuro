@@ -8,7 +8,7 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–12):**
+**Completed (Milestones 1–14):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
@@ -84,6 +84,28 @@ inside the TUI's terminal.
   directory symlinks); terminal edge-case handling (`TERM=dumb` clear error,
   capability probe skipped for dumb/non-TTY/tmux/screen, 0×0 and tiny terminal
   rendering tests).
+
+- Test infrastructure, QA & CI (M13): shared test utilities (`Fixture` builders,
+  deterministic worker gates and `FakePreviewer`); `ratatui` `TestBackend` UI snapshot
+  suite covering wide/medium/narrow layouts, tabs, status bar, modals, and all viewers
+  (`tests/snapshots/`); property tests for sorting/filtering/path handling and
+  fuzz-ish malformed config/image/archive/PDF inputs; real-binary PTY smoke harness
+  (`openpty` + vt100 parser) covering startup latency, navigation, exit modes, editor
+  round-trip, resize, signals, halfblock image fallback, and absence of DSR/Kitty
+  escapes; tmux integration tests (private socket per test) for startup latency,
+  image fallback, editor round-trip, resize, and SIGTERM; GitHub Actions CI workflow
+  running fmt/clippy/tests on Linux and macOS plus PTY smoke and tmux jobs; documented
+  testing layout (`docs/TESTING.md`) and real-terminal manual checklist
+  (`docs/MANUAL_CHECKLIST.md`).
+- Documentation, packaging & release (M14): README install/quick start/keybinding
+  cheat sheet/FAQ, complete `docs/KEYBINDINGS.md` and `docs/CONFIG.md`, `man/kuro.1`,
+  `CHANGELOG.md`, `CONTRIBUTING.md`, MIT `LICENSE`, packaging guide
+  (`docs/PACKAGING.md` with cargo install/tarball/AUR/deb/Homebrew notes), release
+  profile with thin LTO/single codegen unit/stripped symbols, Definition of Done audit
+  (`docs/RELEASE_AUDIT.md`), docs consistency tests (`src/docs_tests.rs`), shell
+  wrapper regression script wired into CI, and cleaned-up architecture/file-structure
+  docs (remaining `xdg-open`/`open` references are GUI-opener rejection policy/tests
+  only).
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.

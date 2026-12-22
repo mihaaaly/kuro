@@ -13,6 +13,15 @@ mod terminal;
 mod ui;
 mod viewer;
 
+#[cfg(test)]
+mod docs_tests;
+#[cfg(test)]
+mod property_tests;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod ui_snapshot_tests;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};

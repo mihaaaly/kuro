@@ -1,0 +1,29 @@
+
+           ┌Help — keybindings──────────────────────────────────────────────────────────┐
+           │ j, Down          move selection down                                       │
+           │ k, Up            move selection up                                         │
+           │ h, Left          go to parent directory                                    │
+           │ l, Right, Enter  enter directory / open file                               │
+           │ [, Alt+Left      history back                                              │
+           │ ], Alt+Right     history forward                                           │
+           │ g                first entry                                               │
+           │ G                last entry                                                │
+           │ .                toggle hidden files                                       │
+           │ a                new file or directory                                     │
+           │ r                rename entry                                              │
+           │ y                copy to file clipboard                                    │
+           │ Alt+y            copy filename to terminal clipboard                       │
+           │ d                cut to file clipboard                                     │
+           │ p                paste clipboard                                           │
+           │ c                duplicate entry                                           │
+           │ D                delete (trash by default)                                 │
+           │ Shift+D          permanent delete                                          │
+           │ u                undo operation                                            │
+           │ U                redo operation                                            │
+           │ B                batch rename marked entries                               │
+           │ P                change permissions                                        │
+           │ L                create symbolic link                                      │
+           │ T                touch entry                                               │
+           │ Y                copy path to terminal clipboard                           │
+           │ /                filter current directory                                  │
+           └────────────────────────────────────────────────────────────────────────────┘

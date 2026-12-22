@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install test tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux zsh fish
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: PTY smoke tests
+        run: cargo test --test pty_smoke -- --nocapture
+        env:
+          TERM: xterm-256color
+      - name: tmux integration tests
+        if: runner.os == 'Linux'
+        run: cargo test --test tmux_integration -- --nocapture --test-threads=1
+      - name: Shell wrapper tests
+        run: bash scripts/test-shell-wrappers.sh

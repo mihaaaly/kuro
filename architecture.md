@@ -47,6 +47,11 @@ happens inside the terminal:
   completions.
 - Robust terminal lifecycle: panic/signal restore, editor/terminal-command suspend and
   restore, no DSR-based clears, bounded capability probing, tmux/screen fallbacks.
+- Documentation and packaging: README (install, quick start, cheat sheet, FAQ),
+  `docs/KEYBINDINGS.md`, `docs/CONFIG.md`, `man/kuro.1`, `docs/PACKAGING.md`,
+  `docs/TESTING.md`, `docs/BENCHMARKS.md`, `docs/RELEASE_AUDIT.md`, `CHANGELOG.md`,
+  `CONTRIBUTING.md`, MIT `LICENSE`, release profile with thin LTO/stripped symbols, and
+  docs consistency tests (`src/docs_tests.rs`).
 
 ## Non-Goals
 
@@ -69,8 +74,8 @@ happens inside the terminal:
 - **Classification:** extension checks + magic-byte sniffing (`infer` 0.22)
 - **Archives:** `zip`, `tar`, `flate2`, `xz2`, `zstd` (feature-scoped; size/traversal
   guards mandatory)
-- **PDF:** embedded renderer spike, or optional terminal-safe CLI (`pdftoppm`/
-  `pdftotext`) with metadata/text fallback; no GUI viewers
+- **PDF:** terminal-safe poppler CLI (`pdftoppm` page rendering with bounded page
+  cache, `pdftotext` and metadata fallback); no GUI viewers
 - **CLI:** std-only parser (`--help`, `--version`, `--select`, `--cwd-file`,
   `--print-cwd`, `--print-selection`, `--config`, `--write-config`); no new dependency
 
@@ -112,23 +117,45 @@ happens inside the terminal:
   sequences.
 - Viewer graphics are cleared when leaving a view or resizing to avoid artifacts.
 
-## Planned File Structure (evolved from current code)
+## Testing & QA
+
+- Unit/integration tests live beside modules (`#[cfg(test)]`), sharing deterministic
+  fixtures/fake previewers/gates from `src/test_support.rs`.
+- UI snapshots render into `ratatui` `TestBackend` (`src/ui_snapshot_tests.rs`,
+  `tests/snapshots/`).
+- Property/fuzz-ish tests cover sorting/filtering/path normalization, config parser,
+  and malformed image/archive/PDF inputs (`src/property_tests.rs`).
+- Real-binary PTY smoke suite (`tests/pty_smoke.rs`, `tests/common/mod.rs`) and tmux
+  integration suite (`tests/tmux_integration.rs`); shell wrapper/completion regression
+  script (`scripts/test-shell-wrappers.sh`); docs consistency tests
+  (`src/docs_tests.rs`) verify CLI flags, keybindings, config schema, TOML examples,
+  and local doc links. CI runs fmt, clippy, tests, PTY, tmux, and shell wrapper checks
+  on Linux/macOS. Manual checklist: `docs/MANUAL_CHECKLIST.md`.
+
+## File Structure
 
 ```text
 src/
 ├── main.rs                 # CLI args, terminal init/restore, signals, main loop
 ├── app.rs                  # AppState, tabs/history, marks, view stack, key dispatch
 ├── event.rs                # Unified AppEvent (Input, Resize, Preview, FsChange, OpProgress)
-├── config.rs               # TOML config, keymaps, themes, handler registry
+├── config.rs               # TOML config, keymaps, handler registry, custom actions
 ├── open.rs                 # FileKind classification + terminal open dispatch
-├── viewer.rs               # View stack, fullscreen image viewer + pager state
+├── viewer.rs               # View stack, viewer state, pager/hex/archive/PDF state
+├── signals.rs              # Signal handling for terminal restore
+├── terminal.rs             # Raw mode/alternate screen, capability probe, suspend/resume
+├── perf_tests.rs           # Ignored release benchmark thresholds
+├── property_tests.rs       # Property/fuzz-ish tests
+├── docs_tests.rs           # Documentation/CLI/keymap/config consistency tests
+├── test_support.rs         # Fixtures, WorkerGate, FakePreviewer, snapshot helpers
+├── ui_snapshot_tests.rs    # ratatui TestBackend snapshot suite
 ├── fs/
 │   ├── mod.rs              # FileEntry model, sorting, filtering, path utils
 │   ├── dir.rs              # Async directory reader worker
 │   ├── ops.rs              # create/rename/copy/move/delete/chmod/symlink/touch
 │   ├── op_worker.rs        # progress/conflict/cancel events + undo/redo journal
 │   ├── rename.rs           # batch-rename templates/regex planning & validation
-│   ├── trash.rs            # Freedesktop-style trash handling
+│   ├── trash.rs            # Freedesktop-style/macOS trash handling
 │   ├── watcher.rs          # Debounced filesystem watcher
 │   └── search.rs           # Incremental filter + recursive search worker
 ├── preview/
@@ -151,4 +178,14 @@ src/
     ├── modal.rs            # Input/confirm/conflict/permission/batch-rename modals
     ├── help.rs             # Generated keybinding/help overlay
     └── theme.rs            # Theme application and color fallbacks
+tests/
+├── common/mod.rs           # PTY harness (openpty + vt100)
+├── pty_smoke.rs            # Real-binary PTY smoke tests
+├── tmux_integration.rs     # Private-socket tmux integration tests
+└── snapshots/              # UI snapshot fixtures
+docs/                       # KEYBINDINGS, CONFIG, PACKAGING, TESTING, BENCHMARKS,
+                            # MANUAL_CHECKLIST, RELEASE_AUDIT
+man/kuro.1                  # Manual page
+contrib/kuro.{bash,zsh,fish} # Shell wrappers + completions
+scripts/                    # perf-check.sh, test-shell-wrappers.sh
 ```

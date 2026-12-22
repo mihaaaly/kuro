@@ -1,0 +1,24 @@
+┌Current: /project [1-5/5]─────────────────┐┌Preview 1-3/3─────────────────────┐
+│    alpha/                                ││alpha                             │
+│    beta/                                 ││beta                              │
+│    docs/                                 ││gamma                             │
+│>   notes.txt                             ││                                  │
+│    zeta.txt                              ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│ ┌Confirm permanent delete──────────────────────────────────────────────────┐ │
+│ │Permanently delete directory 'docs'?                                      │ │
+│ │All contents will be removed permanently.                                 │ │
+│ │y confirm · n / Esc cancel                                                │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+└──────────────────────────────────────────┘└──────────────────────────────────┘
+/project │ file rw-r--r-- 17 B │ sort:name asc dirs-first │ 4/5

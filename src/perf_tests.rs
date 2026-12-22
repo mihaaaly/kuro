@@ -13,7 +13,6 @@ use ratatui::layout::Size;
 use ratatui_image::picker::Picker;
 use tempfile::TempDir;
 
-use crate::fs::FileEntry;
 use crate::fs::dir::DirectoryWorker;
 use crate::preview::PreviewRegistry;
 use crate::preview::worker::{PREVIEW_RESULT_CAPACITY, PreviewWorker};
@@ -24,23 +23,6 @@ fn release_threshold(release_ms: u64, debug_ms: u64) -> Duration {
     } else {
         release_ms
     })
-}
-
-fn entry_for(path: &Path) -> FileEntry {
-    let meta = fs::metadata(path).ok();
-    FileEntry {
-        name: path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        path: path.to_path_buf(),
-        is_dir: false,
-        size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-        mtime: 0,
-        mode: 0o644,
-        is_symlink: false,
-        is_special: false,
-    }
 }
 
 fn rss_kib() -> Option<u64> {
@@ -110,7 +92,7 @@ fn bench_rapid_key_repeat_preview_cancellation() {
     for index in 0..24u32 {
         let path = tmp.path().join(format!("sample-{index:02}.rs"));
         fs::write(&path, &body).unwrap();
-        files.push(entry_for(&path));
+        files.push(crate::test_support::entry_for_path(&path));
     }
 
     let registry = PreviewRegistry::with_picker(Picker::halfblocks());

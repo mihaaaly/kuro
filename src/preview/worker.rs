@@ -631,12 +631,9 @@ fn send_worker_result(
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
-
-    use crossbeam_channel::bounded;
 
     use crate::preview::Previewer;
+    use crate::test_support::{FakePreviewer, WorkerGate};
 
     fn entry(name: &str) -> FileEntry {
         FileEntry {
@@ -648,43 +645,6 @@ mod tests {
             is_symlink: false,
             is_special: false,
             mtime: 0,
-        }
-    }
-
-    /// Blocks on `gate_path` until released, to make in-flight cancellation
-    /// deterministic.
-    struct GatedPreviewer {
-        gate_path: PathBuf,
-        entered: Sender<()>,
-        release: Receiver<()>,
-    }
-
-    impl Previewer for GatedPreviewer {
-        fn can_handle(&self, _entry: &FileEntry) -> bool {
-            true
-        }
-
-        fn preview(&self, entry: &FileEntry) -> PreviewContent {
-            if entry.path == self.gate_path {
-                let _ = self.entered.send(());
-                let _ = self.release.recv();
-            }
-            PreviewContent::Error(entry.name.clone())
-        }
-    }
-
-    struct CountingPreviewer {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl Previewer for CountingPreviewer {
-        fn can_handle(&self, _entry: &FileEntry) -> bool {
-            true
-        }
-
-        fn preview(&self, entry: &FileEntry) -> PreviewContent {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            PreviewContent::Error(entry.name.clone())
         }
     }
 
@@ -710,21 +670,17 @@ mod tests {
 
     #[test]
     fn stale_in_flight_and_queued_results_are_dropped() {
-        let (entered_tx, entered_rx) = bounded(1);
-        let (release_tx, release_rx) = bounded(1);
+        let gate = Arc::new(WorkerGate::new());
         let gated = entry("gated");
-        let previewer = GatedPreviewer {
-            gate_path: gated.path.clone(),
-            entered: entered_tx,
-            release: release_rx,
-        };
+        let previewer = FakePreviewer::with_gate_for("fake", Arc::clone(&gate), gated.path.clone());
         let worker = PreviewWorker::spawn(registry_with(Box::new(previewer)));
 
         // First request starts computing and blocks inside the previewer.
         let stale_gen = worker.request(&gated);
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("worker should start the gated preview");
+        assert!(
+            gate.wait_until_entered(),
+            "worker should start the gated preview"
+        );
 
         // Newer requests arrive while the first is still in flight.
         let queued_gen = worker.request(&entry("queued"));
@@ -732,7 +688,7 @@ mod tests {
         assert!(stale_gen < queued_gen && queued_gen < latest_gen);
 
         // Let the gated preview finish; its result must be discarded.
-        release_tx.send(()).unwrap();
+        gate.release();
 
         let result = preview_result(
             worker
@@ -741,17 +697,16 @@ mod tests {
                 .expect("latest result should arrive"),
         );
         assert_eq!(result.generation, latest_gen);
-        assert_eq!(content_message(&result), "latest");
+        assert_eq!(content_message(&result), "fake:latest");
         // The queued (superseded) request was collapsed; nothing else arrives.
         assert!(worker.results().try_recv().is_err());
     }
 
     #[test]
     fn cache_prevents_recomputing_same_path() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let worker = PreviewWorker::spawn(registry_with(Box::new(CountingPreviewer {
-            calls: Arc::clone(&calls),
-        })));
+        let previewer = FakePreviewer::new("fake");
+        let calls = previewer.calls();
+        let worker = PreviewWorker::spawn(registry_with(Box::new(previewer)));
 
         let file = entry("cached");
         let gen1 = worker.request(&file);
@@ -771,29 +726,25 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(second.generation, gen2);
-        assert_eq!(content_message(&second), "cached");
+        assert_eq!(content_message(&second), "fake:cached");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn cancel_pending_suppresses_in_flight_result() {
-        let (entered_tx, entered_rx) = bounded(1);
-        let (release_tx, release_rx) = bounded(1);
+        let gate = Arc::new(WorkerGate::new());
         let gated = entry("gated");
-        let previewer = GatedPreviewer {
-            gate_path: gated.path.clone(),
-            entered: entered_tx,
-            release: release_rx,
-        };
+        let previewer = FakePreviewer::with_gate_for("fake", Arc::clone(&gate), gated.path.clone());
         let worker = PreviewWorker::spawn(registry_with(Box::new(previewer)));
 
         worker.request(&gated);
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("worker should start the gated preview");
+        assert!(
+            gate.wait_until_entered(),
+            "worker should start the gated preview"
+        );
         let new_generation = worker.cancel_pending();
         assert!(new_generation > 0);
-        release_tx.send(()).unwrap();
+        gate.release();
 
         assert!(
             worker

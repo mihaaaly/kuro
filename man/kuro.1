@@ -1,0 +1,295 @@
+.\" Manual page for kuro
+.TH KURO 1 "2026-12-22" "kuro 0.1.0" "User Commands"
+.SH NAME
+kuro \- terminal-native file manager with asynchronous previews
+.SH SYNOPSIS
+.B kuro
+[\fIOPTIONS\fR] [\fIPATH\fR ...]
+.SH DESCRIPTION
+.B kuro
+is a fast, low-resource terminal file manager with a three-column layout
+(parent, current, preview), asynchronous previews, built-in terminal viewers,
+and complete safe file operations.
+.PP
+Everything it opens stays inside the terminal: there are no GUI launchers and
+no automatic desktop openers such as
+.BR xdg-open (1)
+or
+.BR open (1).
+Text files open in
+.BR $EDITOR
+with managed terminal suspension and restore, or in the built-in read-only pager
+when no editor is configured. Images, PDFs, archives, binaries, and media
+metadata open in built-in TUI viewers. External commands run only when
+explicitly configured as terminal handlers or custom actions.
+.PP
+If a \fIPATH\fR is a directory, it becomes the starting directory. A file path
+starts in its parent directory with that file selected. Multiple positional
+paths open as tabs.
+.SH OPTIONS
+.TP
+.B \-\-select \fIPATH\fR
+Preselect an entry in the first tab. Relative paths are resolved against the
+current directory.
+.TP
+.B \-\-cwd-file \fIPATH\fR
+Write the final working directory to \fIPATH\fR when kuro exits normally. Shell
+wrappers use this to change the caller's directory.
+.TP
+.B \-\-print-cwd
+Print the final working directory on exit.
+.TP
+.B \-\-print-selection
+Print the final selected path on exit, if any.
+.TP
+.B \-\-config \fIPATH\fR
+Use an alternate configuration file instead of
+.I ~/.config/kuro/config.toml
+(or
+.IR $XDG_CONFIG_HOME/kuro/config.toml ).
+.TP
+.B \-\-write-config
+Write the documented default configuration to the config path and exit. The
+file is not overwritten if it already exists.
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.SH TERMINAL-ONLY BEHAVIOR
+.B Enter
+dispatches by file kind:
+.TP
+.I Directory
+Navigate into it.
+.TP
+.I Text/source
+Open in the configured \fIeditor\fR or \fB$EDITOR\fR; otherwise open the
+internal read-only pager (scroll, horizontal scroll, search, line numbers, wrap,
+encoding detection, configurable truncation cap).
+.TP
+.I Image
+Open the built-in fullscreen viewer with zoom, fit/100%, rotate, pan,
+next/previous image, animated GIF frame stepping, and an EXIF/details overlay.
+Graphics use Kitty, Sixel, iTerm2, or halfblock fallback depending on terminal
+capability. During tmux/screen sessions capability probing is skipped and
+halfblocks are used immediately.
+.TP
+.I Binary
+Open the built-in hex viewer (offset, hex, and ASCII columns) with seeked paged
+reads and byte/string search. Press \fBx\fR on any regular file to open the hex
+viewer directly.
+.TP
+.I Archive
+Open the built-in archive browser for zip, tar, tar.gz/tgz, tar.xz/txz,
+tar.zst/tzst, and single-stream gz/xz/zst files, with virtual directories,
+entry previews, and guarded extraction to the current directory.
+.TP
+.I PDF
+Open the built-in PDF viewer. Pages are rendered with
+.B pdftoppm
+when poppler-utils is installed; otherwise text is extracted with
+.B pdftotext
+or metadata is shown.
+.TP
+.I Audio/video
+Show pure-Rust metadata (container, codecs, duration, bitrate, audio details,
+dimensions, common tags). Optional configured terminal players (for example
+.B mpv \-\-vo=tct
+under \fB[external.media]\fR) may open media instead; GUI players are rejected.
+.TP
+.I Executable
+Ask for confirmation, then run in the terminal with the TUI suspended.
+.TP
+.I Special file
+FIFOs, sockets, and device nodes are never read for content previews; entering
+shows metadata.
+.PP
+External filesystem changes refresh the current and parent listings
+automatically and invalidate preview caches.
+.SH KEY BINDINGS
+Default browse keys (all remappable via
+.B [keybindings]
+in the configuration file):
+.TP
+.BR j/k ", " Down/Up
+Move selection.
+.TP
+.BR h/l ", " Left/Right ", " Enter
+Parent directory / enter directory or open file.
+.TP
+.BR g/G
+First/last entry.
+.TP
+.B .
+Toggle hidden files.
+.TP
+.BR a ", " r ", " c ", " T
+New file or directory; rename; duplicate; touch.
+.TP
+.BR y ", " d ", " p
+Copy/cut to file clipboard; paste.
+.TP
+.BR D ", " "Shift+D"
+Move to trash (or permanent delete if configured) / confirmed permanent delete.
+.TP
+.BR u/U
+Undo/redo operation journal.
+.TP
+.BR B ", " P ", " L
+Batch rename marked entries; permissions modal; create symlink.
+.TP
+.BR Y ", " "Alt+y"
+Copy selected path/filename to the terminal clipboard using OSC 52.
+.TP
+.BR Space ", " V ", " A ", " I ", " C
+Toggle mark; range-select; mark all; invert marks; clear marks.
+.TP
+.BR / ", " n/N
+Incremental directory filter; next/previous match.
+.TP
+.B f
+Recursive filename search with streaming results; Enter jumps to a result.
+.TP
+.BR t ", " w ", " Tab ", " "Shift+Tab"
+New tab; close tab; next/previous tab.
+.TP
+.BR [ ", " ]
+Back/forward navigation history (also Alt+Left / Alt+Right).
+.TP
+.B :
+Command mode (\fB:cd <path>\fR, \fB:path <path>\fR).
+.TP
+.B ~
+Jump to home directory.
+.TP
+.BR s ", " S ", " o
+Cycle sort key (name/size/mtime/extension); reverse; toggle directories first.
+.TP
+.B x
+Open the selected file in the hex viewer.
+.TP
+.B M
+Toggle mouse capture (off by default; also \fBKURO_MOUSE=1\fR or \fImouse = true\fR).
+.TP
+.B ?
+Show the keybinding help overlay generated from active bindings.
+.TP
+.BR Ctrl+d ", " Ctrl+u
+Scroll the preview pane down/up.
+.TP
+.BR q ", " Ctrl+c
+Quit.
+.PP
+Viewer keys: in the pager use \fBj/k\fR, \fBPgUp/PgDn\fR, \fBh/l\fR,
+\fB/\fR search, \fBn/N\fR matches, \fB#\fR line numbers, \fBw\fR wrap, and
+\fBq\fR/\fBEsc\fR to close. In the image and PDF viewers use \fB+/-\fR zoom,
+\fB0/1\fR fit/100%, \fBr/R\fR rotate, arrow keys or \fBhjkl\fR pan, \fBn/p\fR
+next/previous page or image, \fBi\fR image metadata, \fB,\fR/\fB.\fR GIF frame
+step, and \fBq\fR/\fBEsc\fR to close. In the hex viewer use \fBj/k\fR,
+\fBPgUp/PgDn\fR, \fBg/G\fR, \fB/\fR search, \fBn\fR repeat, and \fBq\fR/\fBEsc\fR
+to close. In the archive browser use \fBj/k\fR, \fBEnter/l\fR open or preview,
+\fBh/Backspace\fR up, \fBe/x\fR extract, and \fBq\fR/\fBEsc\fR to close. During
+an active operation \fBEsc\fR cancels and \fBCtrl+C\fR quits.
+.PP
+See
+.I docs/KEYBINDINGS.md
+for the complete keymap, chord syntax, modal keys, and remapping rules.
+.SH CONFIGURATION
+The configuration file is TOML (schema \fBversion = 1\fR) with options for
+hidden files, symlink following, mouse, editor, sorting, layout (tabs and pane
+toggles), preview byte/cache limits, trash vs permanent delete, themes and
+color-depth fallbacks, keybindings, an ordered terminal handler registry,
+custom actions, external previewers, and optional terminal-safe external
+media/image/PDF openers. Invalid configs are reported in the status bar and
+kuro starts with defaults. Unknown fields are rejected.
+.PP
+GUI openers and media players without a terminal output (for example
+.B mpv
+without a terminal
+.BR \-\-vo= )
+are rejected at validation time. Command templates support
+\fB{path}\fR, \fB{dir}\fR, \fB{name}\fR, and \fB{selected}\fR placeholders;
+argv arrays run without a shell, and shell strings require \fBshell = true\fR
+with shell-quoted values.
+.PP
+See
+.I docs/CONFIG.md
+for every option, validation rule, precedence order, and examples.
+.SH ENVIRONMENT
+.TP
+.B EDITOR
+Fallback terminal editor for text files when \fIeditor\fR is not set in config.
+.TP
+.B KURO_MOUSE
+If set to \fB1\fR, \fBtrue\fR, \fByes\fR, or \fBon\fR, enables mouse capture when
+the config's \fImouse\fR option is omitted.
+.TP
+.B KURO_TRASH_DIR
+Overrides the trash root directory.
+.TP
+.B XDG_CONFIG_HOME
+Base directory for the default config path.
+.TP
+.B XDG_DATA_HOME
+Base directory for the freedesktop trash on non-macOS systems; defaults to
+.IR ~/.local/share/Trash .
+.TP
+.B TERM
+Terminal type. \fBTERM=dumb\fR exits with a clear error instead of emitting
+control sequences. TMUX/STY multiplexer sessions and screen/tmux terminal types
+skip graphics capability probing.
+.TP
+.B COLORTERM
+Used with \fBTERM\fR to detect truecolor/256/16-color theme depth.
+.SH FILES
+.TP
+.I ~/.config/kuro/config.toml
+Default configuration file (or
+.IR $XDG_CONFIG_HOME/kuro/config.toml ).
+.TP
+.I ~/.local/share/Trash
+Freedesktop trash root on non-macOS systems (or
+.IR $XDG_DATA_HOME/Trash ).
+.TP
+.I ~/.Trash
+Trash root on macOS.
+.SH EXIT STATUS
+.TP
+.B 0
+Success, including \fB\-\-help\fR, \fB\-\-version\fR, and \fB\-\-write-config\fR.
+.TP
+.B 1
+Runtime or terminal error (including \fBTERM=dumb\fR, missing explicit config,
+or failing to write \fB\-\-cwd-file\fR).
+.TP
+.B 2
+Usage error (unknown option, missing option value, or empty \fB\-\-select\fR).
+.SH EXAMPLES
+.TP
+.B kuro
+Browse the current directory.
+.TP
+.B kuro ~/projects src
+Open two start directories as tabs.
+.TP
+.B kuro --select src/main.rs .
+Start in the current directory with \fIsrc/main.rs\fR selected.
+.TP
+.B kuro --write-config --config ./kuro.toml
+Write a documented starter config to a custom path.
+.TP
+.B selected="$(kuro --print-selection)"
+Run the TUI, then print the final selected path after the terminal is restored.
+.TP
+.B kuro \-\-cwd-file "$tmp"
+Shell wrappers use this to change the caller's working directory on exit.
+.SH SEE ALSO
+.BR vim (1),
+.BR mpv (1),
+.BR pdftoppm (1),
+.BR pdftotext (1)
+.PP
+Project documentation: \fIREADME.md\fR, \fIdocs/KEYBINDINGS.md\fR,
+\fIdocs/CONFIG.md\fR, \fIdocs/PACKAGING.md\fR.

@@ -143,6 +143,11 @@ impl TabState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(id: u64, start: &Path, show_hidden: bool) -> Self {
+        Self::new(id, start, show_hidden)
+    }
+
     fn rebuild_filtered(&mut self) {
         let selected_path = self
             .entries
@@ -3503,62 +3508,9 @@ mod tests {
     use ratatui::text::Line;
 
     use crate::preview::PreviewRegistry;
+    use crate::test_support::{fixture, key, settle_app as settle, settled_app};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn settle(app: &mut AppState) {
-        settle_with_conflict(app, None);
-    }
-
-    fn settle_with_conflict(app: &mut AppState, conflict_key: Option<KeyCode>) {
-        let dir_rx = app
-            .directory_results()
-            .expect("directory worker should be available");
-        let op_rx = app
-            .operation_results()
-            .expect("operation worker should be available");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.is_loading_directory() || app.is_operation_active() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            crossbeam_channel::select! {
-                recv(op_rx) -> message => {
-                    let event = message.expect("operation event should arrive");
-                    app.apply_op_event(event);
-                    if matches!(app.modal, Some(ModalState::Conflict { .. }))
-                        && let Some(code) = conflict_key
-                    {
-                        app.handle_key(key(code));
-                    }
-                }
-                recv(dir_rx) -> message => {
-                    let result = message.expect("directory snapshot should arrive");
-                    app.apply_dir_result(result);
-                }
-                default(remaining) => panic!("timed out waiting for app to settle"),
-            }
-        }
-    }
-
-    fn settled_app(path: &Path) -> AppState {
-        let mut app = AppState::new(path);
-        settle(&mut app);
-        app
-    }
-
-    fn fixture() -> TempDir {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        fs::create_dir(root.join("alpha")).unwrap();
-        fs::write(root.join("alpha").join("nested.txt"), b"nested").unwrap();
-        fs::create_dir(root.join("beta")).unwrap();
-        fs::write(root.join("zeta.txt"), b"data").unwrap();
-        fs::write(root.join(".hidden"), b"secret").unwrap();
-        tmp
-    }
 
     #[test]
     fn parent_child_navigation_remembers_position() {

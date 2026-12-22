@@ -1,0 +1,24 @@
+┌Current: /project [1-5/5]─────────────────┐┌Preview 1-3/3─────────────────────┐
+│    alpha/                                ││alpha                             │
+│    beta/                                 ││beta                              │
+│    docs/                                 ││gamma                             │
+│>   notes.txt                             ││                                  │
+│    zeta.txt                              ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│ ┌Batch rename (marked entries)─────────────────────────────────────────────┐ │
+│ │Template ({name} {stem} {ext} {n}) or s/pattern/replacement/:             │ │
+│ │{n}_{name}█                                                               │ │
+│ │                                                                          │ │
+│ │notes.txt -> 1_notes.txt                                                  │ │
+│ │zeta.txt -> 2_zeta.txt                                                    │ │
+│ │Enter apply · Esc cancel · Ctrl+U clear                                   │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+└──────────────────────────────────────────┘└──────────────────────────────────┘
+/project │ file rw-r--r-- 17 B │ sort:name asc dirs-first │ 4/5

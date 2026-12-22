@@ -2,6 +2,11 @@
 name = "kuro"
 version = "0.1.0"
 edition = "2024"
+description = "Fast terminal-native file manager with asynchronous previews"
+license = "MIT"
+readme = "README.md"
+keywords = ["file-manager", "tui", "terminal", "preview"]
+categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 crossbeam-channel = "0.5.17"
@@ -27,4 +32,11 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate", "de
 zstd = "0.14.5"
 
 [dev-dependencies]
+proptest = "1.12.0"
 tempfile = "3.27.0"
+vt100 = "0.18.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
