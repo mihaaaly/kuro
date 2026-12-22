@@ -45,7 +45,12 @@ First complete terminal-native release.
 - Test infrastructure: UI snapshots, property/fuzz-ish tests, PTY smoke harness,
   private-socket tmux integration tests, GitHub Actions CI, and a manual real-terminal
   checklist.
-- Documentation and packaging: expanded README with install/quick start/FAQ, full
-  keybinding and configuration references, man page, packaging notes (cargo install,
-  tarball, AUR/deb/Homebrew), license, contribution guide, release audit, and release
-  profile with LTO and stripped symbols.
+- Documentation and packaging: README with install/quick start/FAQ, full keybinding
+  and configuration references, man page, packaging notes (cargo install, tarball,
+  AUR/deb/Homebrew), license, contribution guide, and release profile with LTO and
+  stripped symbols.
+
+### Fixed
+
+- Filesystem watcher now ignores read-access events, preventing endless preview
+  refreshes and flicker caused by kuro's own file and directory reads.

@@ -278,10 +278,6 @@ fn local_documentation_links_resolve() {
         ("docs/CONFIG.md", CONFIG),
         ("docs/PACKAGING.md", include_str!("../docs/PACKAGING.md")),
         ("docs/TESTING.md", include_str!("../docs/TESTING.md")),
-        (
-            "docs/RELEASE_AUDIT.md",
-            include_str!("../docs/RELEASE_AUDIT.md"),
-        ),
     ] {
         check_local_links(name, text);
     }

@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Select, Sender, bounded};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Quiet period after the last raw event before a refresh is emitted.
 pub const DEBOUNCE_DELAY: Duration = Duration::from_millis(80);
@@ -173,12 +173,19 @@ fn watcher_loop(
     stop: Arc<AtomicBool>,
 ) {
     let (raw_tx, raw_rx) = bounded::<()>(64);
-    // Treat both events and watcher errors (e.g. queue overflows) as a signal
-    // to refresh once the quiet period passes.
-    let callback = move |_result: notify::Result<Event>| {
+    // Only content/name/attribute changes matter; access events (triggered by
+    // kuro's own preview reads) would otherwise cause an endless refresh loop.
+    // Watcher errors (e.g. queue overflows) still request a refresh.
+    let callback = move |result: notify::Result<Event>| {
+        if let Ok(event) = &result
+            && matches!(event.kind, EventKind::Access(_))
+        {
+            return;
+        }
         let _ = raw_tx.try_send(());
     };
-    let mut watcher: Option<RecommendedWatcher> = notify::recommended_watcher(callback).ok();
+    let config = Config::default().with_event_kinds(EventKindMask::CORE);
+    let mut watcher: Option<RecommendedWatcher> = RecommendedWatcher::new(callback, config).ok();
     let mut watched: Vec<PathBuf> = Vec::new();
     let mut debouncer = Debouncer::new(DEBOUNCE_DELAY);
     let mut raw_connected = true;
@@ -287,6 +294,30 @@ mod tests {
         assert!(debouncer.take_if_due(start + Duration::from_millis(150)));
         assert!(!debouncer.take_if_due(start + Duration::from_millis(1000)));
         assert_eq!(debouncer.deadline(), None);
+    }
+
+    #[test]
+    fn watcher_ignores_read_access_events() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("read.txt");
+        fs::write(&file, b"content").unwrap();
+        let watcher = FsWatcher::spawn();
+        let updates = watcher.updates().clone();
+        watcher.set_roots_sync(tmp.path(), None);
+
+        // Reading the directory and file (as previews do) must not refresh.
+        let _ = fs::read_dir(tmp.path()).unwrap().count();
+        let _ = fs::read(&file).unwrap();
+        assert!(
+            updates.recv_timeout(Duration::from_millis(300)).is_err(),
+            "read access should not emit a change notification"
+        );
+
+        // Real mutations still notify.
+        fs::write(&file, b"changed").unwrap();
+        updates
+            .recv_timeout(Duration::from_secs(3))
+            .expect("watcher should report the modified file");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Performance, Memory & Reliability Checks (Milestone 12)
+# Performance, Memory & Reliability Checks
 
 All checks are repeatable with one command:
 
