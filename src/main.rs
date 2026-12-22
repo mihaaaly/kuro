@@ -5,6 +5,8 @@ mod event;
 mod fs;
 mod open;
 mod preview;
+mod signals;
+mod terminal;
 mod ui;
 mod viewer;
 
@@ -15,14 +17,16 @@ use std::process::Command;
 
 use crossbeam_channel::Receiver;
 use ratatui::DefaultTerminal;
-use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
 use crate::app::{Action, AppState};
 use crate::event::AppEvent;
+use crate::fs::dir::DirResult;
+use crate::fs::watcher::{FsChange, FsWatcher};
 use crate::preview::PreviewRegistry;
 use crate::preview::worker::{PreviewWorker, WorkerResult};
+use crate::signals::SignalHandle;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
@@ -70,14 +74,16 @@ fn main() -> io::Result<()> {
     .unwrap_or_else(|_| Picker::halfblocks());
     let mut app = AppState::new(&start);
     app.set_editor(open::configured_editor());
-    let mut terminal = ratatui::try_init()?;
+    terminal::install_panic_hook();
+    let mut terminal = terminal::init_terminal()?;
     let result = run(&mut terminal, &mut app, picker);
-    ratatui::restore();
+    let restore_result = terminal::restore_terminal();
     let write_result = match cli.cwd_file {
         Some(path) => std::fs::write(&path, app.cwd.to_string_lossy().as_bytes()),
         None => Ok(()),
     };
     result?;
+    restore_result?;
     write_result?;
     Ok(())
 }
@@ -89,26 +95,81 @@ enum Flow {
     RunExecutable(PathBuf),
 }
 
+struct LoopChannels<'a> {
+    input: &'a Receiver<AppEvent>,
+    preview: &'a Receiver<WorkerResult>,
+    directory: &'a Receiver<DirResult>,
+    fs: &'a Receiver<FsChange>,
+    signals: &'a SignalHandle,
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io::Result<()> {
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
-    let input = event::spawn_input_thread()?;
+
+    let mut input = event::spawn_input_thread()?;
     let input_rx = input.receiver().clone();
+
     let worker = PreviewWorker::spawn(PreviewRegistry::with_picker(picker));
     let result_rx = worker.results().clone();
     app.attach_preview_worker(worker);
 
+    let dir_rx = app
+        .directory_results()
+        .expect("directory worker should be available");
+    let watcher = FsWatcher::spawn();
+    let fs_rx = watcher.updates().clone();
+    app.attach_fs_watcher(watcher);
+
+    let signals = match SignalHandle::spawn() {
+        Ok(signals) => signals,
+        Err(err) => {
+            input.shutdown();
+            app.shutdown_workers();
+            return Err(err);
+        }
+    };
+
+    let result = main_loop(
+        terminal, app, &input, &input_rx, &result_rx, &dir_rx, &fs_rx, &signals,
+    );
+
+    input.shutdown();
+    app.shutdown_workers();
+    let mut signals = signals;
+    signals.shutdown();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn main_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut AppState,
+    input: &event::InputHandle,
+    input_rx: &Receiver<AppEvent>,
+    preview_rx: &Receiver<WorkerResult>,
+    dir_rx: &Receiver<DirResult>,
+    fs_rx: &Receiver<FsChange>,
+    signals: &SignalHandle,
+) -> io::Result<()> {
+    let channels = LoopChannels {
+        input: input_rx,
+        preview: preview_rx,
+        directory: dir_rx,
+        fs: fs_rx,
+        signals,
+    };
     loop {
         if app.take_needs_clear() {
-            force_full_redraw(terminal)?;
+            terminal::force_full_redraw(terminal)?;
         }
         terminal.draw(|frame| ui::render(frame, app))?;
-        match wait_for_update(&input_rx, &result_rx, app) {
+        match wait_for_update(&channels, app) {
             Flow::Continue => {}
             Flow::Quit => return Ok(()),
             Flow::OpenEditor(path) => {
                 if let Err(err) =
-                    suspend_and_run(terminal, app, &input, &input_rx, || open_in_editor(&path))
+                    suspend_and_run(terminal, app, input, input_rx, || open_in_editor(&path))
                 {
                     app.status_error = Some(format!("{}: {err}", path.display()));
                 }
@@ -116,7 +177,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
             Flow::RunExecutable(path) => {
                 let cwd = app.cwd.clone();
                 let display_path = path.clone();
-                if let Err(err) = suspend_and_run(terminal, app, &input, &input_rx, || {
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, || {
                     run_executable(&path, &cwd)
                 }) {
                     app.status_error = Some(format!("{}: {err}", display_path.display()));
@@ -126,16 +187,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io
     }
 }
 
-/// Clears the terminal and resets Ratatui's back buffer without issuing a
-/// cursor-position (DSR) query. Used when leaving fullscreen views so
-/// graphics protocols do not leave artifacts behind.
-fn force_full_redraw(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    let size = terminal.size()?;
-    terminal.resize(Rect::new(0, 0, size.width, size.height))?;
-    Ok(())
-}
-
-/// Releases the terminal, runs `action`, then restores the TUI and reloads
+/// Releases the terminal, runs `action`, then restores the TUI and refreshes
 /// the directory. No DSR queries are issued on return.
 fn suspend_and_run(
     terminal: &mut DefaultTerminal,
@@ -144,17 +196,9 @@ fn suspend_and_run(
     input_rx: &Receiver<AppEvent>,
     action: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    input.pause();
-    ratatui::restore();
-    let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
+    terminal::suspend_tui(input)?;
     let action_result = action();
-    *terminal = ratatui::try_init()?;
-    crossterm::execute!(
-        io::stdout(),
-        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
-    )?;
-    while input_rx.try_recv().is_ok() {}
-    input.resume();
+    terminal::resume_tui(terminal, input, input_rx)?;
 
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
@@ -189,15 +233,13 @@ fn run_executable(path: &Path, cwd: &Path) -> io::Result<()> {
     }
 }
 
-/// Blocks until an input, resize, or fresh preview result changes app state.
-fn wait_for_update(
-    input_rx: &Receiver<AppEvent>,
-    result_rx: &Receiver<WorkerResult>,
-    app: &mut AppState,
-) -> Flow {
+/// Blocks until an input, resize, preview, directory, watcher, or signal
+/// event changes app state.
+fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
+    let signal_rx = channels.signals.notifications();
     loop {
         crossbeam_channel::select! {
-            recv(input_rx) -> message => match message {
+            recv(channels.input) -> message => match message {
                 Ok(AppEvent::Input(key)) => {
                     return match app.handle_key(key) {
                         Action::Continue => Flow::Continue,
@@ -212,13 +254,43 @@ fn wait_for_update(
                 }
                 Err(_) => return Flow::Quit,
             },
-            recv(result_rx) -> message => {
+            recv(channels.preview) -> message => {
                 if let Ok(result) = message
                     && app.apply_worker_result(result)
                 {
                     return Flow::Continue;
                 }
                 // Stale worker result: ignore without redrawing.
+            },
+            recv(channels.directory) -> message => {
+                if let Ok(result) = message
+                    && app.apply_dir_result(result)
+                {
+                    return Flow::Continue;
+                }
+                // Stale directory snapshot: ignore without redrawing.
+            },
+            recv(channels.fs) -> message => {
+                if let Ok(change) = message
+                    && app.apply_fs_change(change)
+                {
+                    return Flow::Continue;
+                }
+            },
+            recv(signal_rx) -> message => match message {
+                Ok(()) => {
+                    let pending = channels.signals.take_pending();
+                    if pending.terminate {
+                        return Flow::Quit;
+                    }
+                    if pending.winch {
+                        if let Ok((width, height)) = crossterm::terminal::size() {
+                            app.set_terminal_size(width, height);
+                        }
+                        return Flow::Continue;
+                    }
+                }
+                Err(_) => return Flow::Quit,
             },
         }
     }

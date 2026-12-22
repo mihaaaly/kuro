@@ -166,6 +166,12 @@ impl PreviewRegistry {
 
     /// Produces preview content for `entry` using terminal geometry.
     pub fn preview_with_context(&self, entry: &FileEntry, ctx: &PreviewContext) -> PreviewContent {
+        if entry.is_special {
+            return PreviewContent::Metadata(MetadataInfo::from_entry(
+                entry,
+                crate::open::FileKind::Special.label(),
+            ));
+        }
         for previewer in &self.previewers {
             if previewer.can_handle(entry) {
                 return previewer.preview_with_context(entry, ctx);
@@ -194,6 +200,8 @@ mod tests {
             is_dir,
             size: 0,
             mode: 0o644,
+            is_symlink: false,
+            is_special: false,
         }
     }
 
@@ -208,6 +216,19 @@ mod tests {
 
         let missing = registry.preview(&entry("missing.txt", false));
         assert!(matches!(missing, PreviewContent::Error(_)));
+    }
+
+    #[test]
+    fn special_files_never_reach_content_previewers() {
+        let registry = PreviewRegistry::new();
+        let mut special = entry("device.png", false);
+        special.is_special = true;
+        match registry.preview(&special) {
+            PreviewContent::Metadata(info) => {
+                assert_eq!(info.kind, crate::open::FileKind::Special.label());
+            }
+            other => panic!("expected metadata, got {other:?}"),
+        }
     }
 
     #[test]

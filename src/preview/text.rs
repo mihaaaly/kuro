@@ -52,10 +52,16 @@ impl Default for TextPreviewer {
 
 impl Previewer for TextPreviewer {
     fn can_handle(&self, entry: &FileEntry) -> bool {
-        !entry.is_dir
+        !entry.is_dir && !entry.is_special
     }
 
     fn preview(&self, entry: &FileEntry) -> PreviewContent {
+        if entry.is_special {
+            return PreviewContent::Metadata(MetadataInfo::from_entry(
+                entry,
+                crate::open::FileKind::Special.label(),
+            ));
+        }
         let (bytes, truncated) = match read_limited(&entry.path) {
             Ok(result) => result,
             Err(err) => return PreviewContent::Error(format!("{}: {err}", entry.path.display())),
@@ -193,6 +199,8 @@ mod tests {
             is_dir: false,
             size: meta.len(),
             mode: meta.permissions().mode() & 0o7777,
+            is_symlink: false,
+            is_special: false,
         }
     }
 
@@ -329,6 +337,8 @@ mod tests {
             is_dir: false,
             size: 0,
             mode: 0o644,
+            is_symlink: false,
+            is_special: false,
         };
         assert!(matches!(
             TextPreviewer.preview(&entry),

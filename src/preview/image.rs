@@ -262,7 +262,7 @@ impl Default for ImagePreviewer {
 
 impl Previewer for ImagePreviewer {
     fn can_handle(&self, entry: &FileEntry) -> bool {
-        !entry.is_dir && is_supported_image_path(&entry.path)
+        !entry.is_dir && !entry.is_special && is_supported_image_path(&entry.path)
     }
 
     fn preview(&self, entry: &FileEntry) -> PreviewContent {
@@ -379,6 +379,8 @@ mod tests {
             is_dir,
             size: 0,
             mode: 0o644,
+            is_symlink: false,
+            is_special: false,
         }
     }
 
@@ -392,6 +394,9 @@ mod tests {
             assert!(!previewer.can_handle(&entry(name, false)), "{name}");
         }
         assert!(!previewer.can_handle(&entry("dir.png", true)));
+        let mut special = entry("special.png", false);
+        special.is_special = true;
+        assert!(!previewer.can_handle(&special));
     }
 
     #[test]
@@ -408,6 +413,8 @@ mod tests {
                 is_dir: false,
                 size: meta.len(),
                 mode: 0o644,
+                is_symlink: false,
+                is_special: false,
             };
             assert!(matches!(
                 previewer.preview(&file_entry),
@@ -430,6 +437,8 @@ mod tests {
             is_dir: false,
             size: fs::metadata(tmp.path().join("pixel.png")).unwrap().len(),
             mode: 0o644,
+            is_symlink: false,
+            is_special: false,
         };
         let content = previewer.preview_with_context(
             &file_entry,

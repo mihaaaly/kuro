@@ -28,6 +28,7 @@ pub enum FileKind {
     Archive,
     Binary,
     Executable,
+    Special,
     Unsupported,
 }
 
@@ -42,6 +43,7 @@ impl FileKind {
             Self::Archive => "Archive",
             Self::Binary => "Binary file",
             Self::Executable => "Executable",
+            Self::Special => "Special file",
             Self::Unsupported => "File",
         }
     }
@@ -192,6 +194,9 @@ pub fn quick_classify(entry: &FileEntry) -> FileKind {
     if entry.is_dir {
         return FileKind::Dir;
     }
+    if entry.is_special {
+        return FileKind::Special;
+    }
     if crate::preview::image::is_supported_image_path(&entry.path) {
         return FileKind::Image;
     }
@@ -281,6 +286,9 @@ pub fn classify_entry(entry: &FileEntry) -> FileKind {
     if entry.is_dir {
         return FileKind::Dir;
     }
+    if entry.is_special {
+        return FileKind::Special;
+    }
     let quick = quick_classify(entry);
     match quick {
         // These are already authoritative from metadata/extension; avoid
@@ -289,7 +297,8 @@ pub fn classify_entry(entry: &FileEntry) -> FileKind {
         | FileKind::Image
         | FileKind::Pdf
         | FileKind::Archive
-        | FileKind::Executable => {
+        | FileKind::Executable
+        | FileKind::Special => {
             return quick;
         }
         FileKind::Text | FileKind::Binary | FileKind::Unsupported => {}
@@ -371,6 +380,8 @@ mod tests {
             is_dir,
             size: 0,
             mode,
+            is_symlink: false,
+            is_special: false,
         }
     }
 
@@ -410,6 +421,14 @@ mod tests {
             quick_classify(&entry(Path::new("/tmp/mystery"), false, 0o644)),
             FileKind::Unsupported
         );
+
+        let mut special = entry(Path::new("/tmp/pipe"), false, 0o644);
+        special.is_special = true;
+        assert_eq!(quick_classify(&special), FileKind::Special);
+        assert_eq!(classify_entry(&special), FileKind::Special);
+        let mut special_png = entry(Path::new("/tmp/device.png"), false, 0o644);
+        special_png.is_special = true;
+        assert_eq!(quick_classify(&special_png), FileKind::Special);
     }
 
     #[test]

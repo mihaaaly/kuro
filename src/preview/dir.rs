@@ -38,6 +38,8 @@ mod tests {
             is_dir: meta.is_dir(),
             size: meta.len(),
             mode: meta.permissions().mode() & 0o7777,
+            is_symlink: meta.file_type().is_symlink(),
+            is_special: false,
         }
     }
 
@@ -90,6 +92,8 @@ mod tests {
             is_dir: true,
             size: 0,
             mode: 0o755,
+            is_symlink: false,
+            is_special: false,
         };
         assert!(matches!(
             DirPreviewer.preview(&entry),

@@ -1,12 +1,14 @@
 //! Application state, navigation, and key dispatch.
 
-use std::fs as stdfs;
 use std::path::{Path, PathBuf};
 
+use crossbeam_channel::Receiver;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Rect, Size};
 
-use crate::fs::{self, FileEntry, ops};
+use crate::fs::dir::{DirResult, DirectoryWorker};
+use crate::fs::watcher::{FsChange, FsWatcher};
+use crate::fs::{FileEntry, ops};
 use crate::open::{self, FileKind};
 use crate::preview::image;
 use crate::preview::worker::{PreviewResult, PreviewWorker, ViewerRenderResult, WorkerResult};
@@ -68,15 +70,29 @@ pub struct AppState {
     editor: Option<String>,
     needs_clear: bool,
     worker: Option<PreviewWorker>,
+    dir_worker: Option<DirectoryWorker>,
+    dir_generation: u64,
+    pending_dir: Option<PendingDir>,
+    startup_generation: Option<u64>,
+    startup_fallback: Option<PathBuf>,
+    watcher: Option<FsWatcher>,
+    watched_roots: Option<(PathBuf, Option<PathBuf>)>,
+}
+
+struct PendingDir {
+    generation: u64,
+    select_name: Option<String>,
+    fallback_index: usize,
+    previous_show_hidden: bool,
 }
 
 impl AppState {
     /// Creates state rooted at `start`, falling back to the process working
     /// directory if `start` cannot be read.
     pub fn new(start: &Path) -> Self {
-        let start = normalize(start);
+        let dir_worker = DirectoryWorker::spawn();
         let mut app = Self {
-            cwd: start.clone(),
+            cwd: start.to_path_buf(),
             entries: Vec::new(),
             selected: 0,
             show_hidden: false,
@@ -95,16 +111,63 @@ impl AppState {
             editor: None,
             needs_clear: false,
             worker: None,
+            dir_worker: Some(dir_worker),
+            dir_generation: 0,
+            pending_dir: None,
+            startup_generation: None,
+            startup_fallback: std::env::current_dir().ok(),
+            watcher: None,
+            watched_roots: None,
         };
-        if !app.load_dir(start.clone(), None)
-            && let Ok(cwd) = std::env::current_dir()
-        {
-            let cwd = normalize(&cwd);
-            if cwd != start {
-                app.load_dir(cwd, None);
-            }
-        }
+        let generation = app.request_directory(start.to_path_buf(), false, None, 0, false);
+        app.startup_generation = Some(generation);
         app
+    }
+
+    /// True while a directory snapshot request is outstanding.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_loading_directory(&self) -> bool {
+        self.pending_dir.is_some()
+    }
+
+    /// Channel on which directory snapshots arrive.
+    pub fn directory_results(&self) -> Option<Receiver<DirResult>> {
+        self.dir_worker
+            .as_ref()
+            .map(|worker| worker.results().clone())
+    }
+
+    /// Attaches the filesystem watcher and starts watching the current
+    /// directory and its parent.
+    pub fn attach_fs_watcher(&mut self, watcher: FsWatcher) {
+        self.watcher = Some(watcher);
+        self.update_watcher_roots();
+    }
+
+    /// Stops background workers and the watcher before exit.
+    pub fn shutdown_workers(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut dir_worker) = self.dir_worker.take() {
+            dir_worker.shutdown();
+        }
+        if let Some(mut watcher) = self.watcher.take() {
+            watcher.shutdown();
+        }
+        self.watched_roots = None;
+    }
+
+    fn update_watcher_roots(&mut self) {
+        let current = self.cwd.clone();
+        let parent = current.parent().map(Path::to_path_buf);
+        if self.watched_roots.as_ref() == Some(&(current.clone(), parent.clone())) {
+            return;
+        }
+        if let Some(watcher) = self.watcher.as_ref() {
+            watcher.set_roots(&current, parent.as_deref());
+            self.watched_roots = Some((current, parent));
+        }
     }
 
     pub fn selected_entry(&self) -> Option<&FileEntry> {
@@ -355,26 +418,23 @@ impl AppState {
         self.load_dir(parent, old_name.as_deref())
     }
 
-    /// Toggles hidden-file visibility, preserving the selected entry if possible.
+    /// Toggles hidden-file visibility, preserving the selected entry if
+    /// possible. The refreshed listing arrives asynchronously.
     pub fn toggle_hidden(&mut self) {
-        let next_visible = !self.show_hidden;
-        let selected_name = self.selected_entry().map(|entry| entry.name.clone());
-        match fs::read_dir(&self.cwd, next_visible) {
-            Ok(entries) => {
-                self.show_hidden = next_visible;
-                self.entries = entries;
-                self.selected = selected_name
-                    .and_then(|name| self.entries.iter().position(|e| e.name == name))
-                    .unwrap_or(0)
-                    .min(self.entries.len().saturating_sub(1));
-                self.refresh_parent();
-                self.status_error = None;
-                self.request_preview();
-            }
-            Err(err) => {
-                self.status_error = Some(format!("{}: {err}", self.cwd.display()));
-            }
+        if self.dir_worker.is_none() {
+            return;
         }
+        let previous = self.show_hidden;
+        let next_visible = !previous;
+        let selected_name = self.selected_entry().map(|entry| entry.name.clone());
+        self.show_hidden = next_visible;
+        self.request_directory(
+            self.cwd.clone(),
+            next_visible,
+            selected_name,
+            self.selected,
+            previous,
+        );
     }
 
     /// Dispatches a key press to a navigation, view, or file-operation action.
@@ -461,7 +521,11 @@ impl AppState {
                 self.start_run_executable(entry);
                 Action::Continue
             }
-            FileKind::Binary | FileKind::Pdf | FileKind::Archive | FileKind::Unsupported => {
+            FileKind::Binary
+            | FileKind::Pdf
+            | FileKind::Archive
+            | FileKind::Special
+            | FileKind::Unsupported => {
                 self.open_metadata_overlay(entry, kind);
                 Action::Continue
             }
@@ -543,6 +607,9 @@ impl AppState {
             }
             FileKind::Archive => {
                 "Archive — built-in terminal archive browser planned for Milestone 9. Preview stays in the terminal."
+            }
+            FileKind::Special => {
+                "Special file (FIFO, socket, or device) — content previews are skipped for safety."
             }
             _ => "No built-in viewer for this file type yet. Preview stays in the terminal.",
         };
@@ -916,6 +983,95 @@ impl AppState {
         self.reload_after_change(None);
     }
 
+    /// Handles a debounced filesystem change: invalidates cached previews
+    /// and refreshes the current and parent listings.
+    pub fn apply_fs_change(&mut self, _change: FsChange) -> bool {
+        if self.dir_worker.is_none() {
+            return false;
+        }
+        if let Some(worker) = &self.worker {
+            worker.invalidate_all();
+        }
+        let desired = self.selected_entry().map(|entry| entry.name.clone());
+        self.request_directory(
+            self.cwd.clone(),
+            self.show_hidden,
+            desired,
+            self.selected,
+            self.show_hidden,
+        );
+        true
+    }
+
+    /// Applies a directory snapshot if it belongs to the latest request.
+    /// Returns false for stale results, which are ignored without redraw.
+    pub fn apply_dir_result(&mut self, result: DirResult) -> bool {
+        if result.generation != self.dir_generation {
+            return false;
+        }
+        let Some(pending) = self.pending_dir.take() else {
+            return false;
+        };
+        if pending.generation != result.generation {
+            self.pending_dir = Some(pending);
+            return false;
+        }
+        match result.listing {
+            Ok(listing) => {
+                if self.startup_generation == Some(result.generation) {
+                    self.startup_generation = None;
+                }
+                self.show_hidden = result.show_hidden;
+                self.cwd = result.path;
+                self.entries = listing.entries;
+                self.selected = pending
+                    .select_name
+                    .as_deref()
+                    .and_then(|name| self.entries.iter().position(|e| e.name == name))
+                    .unwrap_or(pending.fallback_index)
+                    .min(self.entries.len().saturating_sub(1));
+                self.parent_entries = listing.parent_entries;
+                self.status_error = if listing.unreadable_entries > 0 {
+                    let detail = listing
+                        .first_error
+                        .map(|err| format!(" ({err})"))
+                        .unwrap_or_default();
+                    Some(format!(
+                        "{}: {} unreadable entries{detail}",
+                        self.cwd.display(),
+                        listing.unreadable_entries
+                    ))
+                } else {
+                    None
+                };
+                self.update_watcher_roots();
+                if self.is_browsing() {
+                    self.request_preview_force();
+                }
+                true
+            }
+            Err(message) => {
+                self.show_hidden = pending.previous_show_hidden;
+                if self.startup_generation == Some(result.generation) {
+                    self.startup_generation = None;
+                    if let Some(fallback) = self.startup_fallback.take() {
+                        self.status_error = None;
+                        self.request_directory(
+                            fallback,
+                            self.show_hidden,
+                            None,
+                            0,
+                            self.show_hidden,
+                        );
+                        return true;
+                    }
+                }
+                self.status_error = Some(format!("{}: {message}", result.path.display()));
+                true
+            }
+        }
+    }
+
     fn reload_after_change(&mut self, select_name: Option<&str>) {
         let desired = select_name
             .map(str::to_string)
@@ -923,42 +1079,52 @@ impl AppState {
         if let Some(worker) = &self.worker {
             worker.invalidate_all();
         }
-        match fs::read_dir(&self.cwd, self.show_hidden) {
-            Ok(entries) => {
-                self.entries = entries;
-                self.selected = desired
-                    .and_then(|name| self.entries.iter().position(|e| e.name == name))
-                    .unwrap_or_else(|| self.selected.min(self.entries.len().saturating_sub(1)));
-                self.refresh_parent();
-                self.status_error = None;
-                self.request_preview_force();
-            }
-            Err(err) => {
-                self.status_error = Some(format!("{}: {err}", self.cwd.display()));
-            }
+        if self.dir_worker.is_none() {
+            return;
         }
+        self.request_directory(
+            self.cwd.clone(),
+            self.show_hidden,
+            desired,
+            self.selected,
+            self.show_hidden,
+        );
     }
 
     fn load_dir(&mut self, target: PathBuf, select_name: Option<&str>) -> bool {
-        let target = normalize(&target);
-        match fs::read_dir(&target, self.show_hidden) {
-            Ok(entries) => {
-                self.cwd = target;
-                self.entries = entries;
-                self.selected = select_name
-                    .and_then(|name| self.entries.iter().position(|e| e.name == name))
-                    .unwrap_or(0)
-                    .min(self.entries.len().saturating_sub(1));
-                self.refresh_parent();
-                self.status_error = None;
-                self.request_preview();
-                true
-            }
-            Err(err) => {
-                self.status_error = Some(format!("{}: {err}", target.display()));
-                false
-            }
+        if self.dir_worker.is_none() {
+            return false;
         }
+        self.request_directory(
+            target,
+            self.show_hidden,
+            select_name.map(str::to_string),
+            0,
+            self.show_hidden,
+        );
+        true
+    }
+
+    fn request_directory(
+        &mut self,
+        path: PathBuf,
+        show_hidden: bool,
+        select_name: Option<String>,
+        fallback_index: usize,
+        previous_show_hidden: bool,
+    ) -> u64 {
+        let Some(worker) = self.dir_worker.as_ref() else {
+            return self.dir_generation;
+        };
+        let generation = worker.request(&path, show_hidden);
+        self.dir_generation = generation;
+        self.pending_dir = Some(PendingDir {
+            generation,
+            select_name,
+            fallback_index,
+            previous_show_hidden,
+        });
+        generation
     }
 
     /// Requests a preview for the selected entry if the target changed.
@@ -999,26 +1165,6 @@ impl AppState {
             }
         }
     }
-
-    fn refresh_parent(&mut self) {
-        self.parent_entries = self
-            .cwd
-            .parent()
-            .and_then(|parent| fs::read_dir(parent, self.show_hidden).ok())
-            .unwrap_or_default();
-    }
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    stdfs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        }
-    })
 }
 
 #[cfg(test)]
@@ -1030,10 +1176,31 @@ mod tests {
     use ratatui::text::Line;
 
     use crate::preview::PreviewRegistry;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn settle(app: &mut AppState) {
+        let rx = app
+            .directory_results()
+            .expect("directory worker should be available");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_loading_directory() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = rx
+                .recv_timeout(remaining)
+                .expect("directory snapshot should arrive");
+            app.apply_dir_result(result);
+        }
+    }
+
+    fn settled_app(path: &Path) -> AppState {
+        let mut app = AppState::new(path);
+        settle(&mut app);
+        app
     }
 
     fn fixture() -> TempDir {
@@ -1050,7 +1217,7 @@ mod tests {
     #[test]
     fn parent_child_navigation_remembers_position() {
         let tmp = fixture();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         let names: Vec<&str> = app.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "beta", "zeta.txt"]);
 
@@ -1065,12 +1232,16 @@ mod tests {
         // Entering a regular file is a no-op.
         app.select_last();
         assert!(!app.enter_selected());
-        assert_eq!(app.cwd, normalize(tmp.path()));
+        assert_eq!(app.cwd, crate::fs::normalize_path(tmp.path()));
 
         // Enter the first directory via `l`.
         app.select_first();
         app.handle_key(key(KeyCode::Char('l')));
-        assert_eq!(app.cwd, normalize(&tmp.path().join("alpha")));
+        settle(&mut app);
+        assert_eq!(
+            app.cwd,
+            crate::fs::normalize_path(&tmp.path().join("alpha"))
+        );
         assert_eq!(app.entries.len(), 1);
         assert_eq!(app.entries[0].name, "nested.txt");
 
@@ -1080,7 +1251,8 @@ mod tests {
 
         // `h` returns to the parent and reselects "alpha".
         app.handle_key(key(KeyCode::Char('h')));
-        assert_eq!(app.cwd, normalize(tmp.path()));
+        settle(&mut app);
+        assert_eq!(app.cwd, crate::fs::normalize_path(tmp.path()));
         assert_eq!(app.selected_entry().unwrap().name, "alpha");
     }
 
@@ -1088,7 +1260,7 @@ mod tests {
     fn selection_wraps_and_empty_dirs_are_safe() {
         let tmp = TempDir::new().unwrap();
         fs::create_dir(tmp.path().join("empty")).unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.select_last();
         app.select_next();
         assert_eq!(app.selected, 0);
@@ -1096,6 +1268,7 @@ mod tests {
         assert_eq!(app.selected, 0);
 
         app.enter_selected();
+        settle(&mut app);
         assert!(app.entries.is_empty());
         app.select_next();
         app.select_previous();
@@ -1106,7 +1279,7 @@ mod tests {
 
     #[test]
     fn root_has_no_parent_navigation() {
-        let mut app = AppState::new(Path::new("/"));
+        let mut app = settled_app(Path::new("/"));
         assert_eq!(app.cwd, PathBuf::from("/"));
         assert!(!app.leave_to_parent());
         assert_eq!(app.cwd, PathBuf::from("/"));
@@ -1115,13 +1288,15 @@ mod tests {
     #[test]
     fn hidden_toggle_preserves_selection() {
         let tmp = fixture();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.select_last(); // zeta.txt
         app.handle_key(key(KeyCode::Char('.')));
+        settle(&mut app);
         assert!(app.show_hidden);
         assert!(app.entries.iter().any(|e| e.name == ".hidden"));
         assert_eq!(app.selected_entry().unwrap().name, "zeta.txt");
         app.handle_key(key(KeyCode::Char('.')));
+        settle(&mut app);
         assert!(!app.show_hidden);
         assert!(!app.entries.iter().any(|e| e.name == ".hidden"));
     }
@@ -1135,12 +1310,13 @@ mod tests {
         // Skip if the current user can still read it (e.g. running as root).
         let readable = fs::read_dir(&denied).is_ok();
 
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         if !readable {
             let idx = app.entries.iter().position(|e| e.name == "denied").unwrap();
             app.selected = idx;
-            assert!(!app.enter_selected());
-            assert_eq!(app.cwd, normalize(tmp.path()));
+            assert!(app.enter_selected());
+            settle(&mut app);
+            assert_eq!(app.cwd, crate::fs::normalize_path(tmp.path()));
             assert!(app.status_error.is_some());
         }
 
@@ -1150,7 +1326,7 @@ mod tests {
     #[test]
     fn quit_keys_return_quit() {
         let tmp = TempDir::new().unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::Quit);
         assert_eq!(
             app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -1162,7 +1338,7 @@ mod tests {
     #[test]
     fn preview_scrolling_is_half_page_and_clamped() {
         let tmp = TempDir::new().unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.preview = PreviewContent::Text {
             lines: (0..100).map(|i| Line::raw(format!("line {i}"))).collect(),
             truncated: false,
@@ -1190,7 +1366,7 @@ mod tests {
     #[test]
     fn stale_preview_results_are_ignored() {
         let tmp = TempDir::new().unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.preview_generation = 5;
         app.preview = PreviewContent::Loading;
 
@@ -1221,7 +1397,7 @@ mod tests {
     #[test]
     fn enter_on_text_requests_editor_when_configured() {
         let tmp = fixture();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.set_editor(Some("vi".to_string()));
         app.select_last();
         let expected = app.selected_entry().unwrap().path.clone();
@@ -1235,7 +1411,7 @@ mod tests {
     fn enter_on_text_opens_pager_without_editor() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("notes.txt"), b"hello\nworld\n").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.select_first();
         assert_eq!(app.preview_kind, FileKind::Text);
         app.preview = PreviewContent::Text {
@@ -1258,7 +1434,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("image.png"), b"not-a-real-image").unwrap();
         fs::write(tmp.path().join("other.png"), b"also-not").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
 
         app.select_first();
         assert_eq!(app.preview_kind, FileKind::Image);
@@ -1298,7 +1474,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("data.bin"), b"\0binary").unwrap();
         fs::write(tmp.path().join("doc.pdf"), b"%PDF-1.7\n").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
 
         app.select_first(); // data.bin
         app.preview_kind = FileKind::Binary;
@@ -1332,7 +1508,7 @@ mod tests {
         let tool = tmp.path().join("tool");
         fs::write(&tool, b"#!/bin/sh\necho hi\n").unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         app.select_first();
         assert_eq!(app.preview_kind, FileKind::Executable);
         assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
@@ -1352,7 +1528,7 @@ mod tests {
     fn pager_search_input_and_navigation_keys() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("notes.txt"), b"alpha\nneedle\nomega\n").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         // Keep a small pager viewport so vertical scrolling is observable.
         app.set_terminal_size(40, 4);
         app.select_first();
@@ -1399,12 +1575,13 @@ mod tests {
     #[test]
     fn create_file_and_directory_via_input_modal() {
         let tmp = TempDir::new().unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
 
         app.handle_key(key(KeyCode::Char('a')));
         assert!(matches!(app.modal, Some(ModalState::Input { .. })));
         type_text(&mut app, "new.txt");
         app.handle_key(key(KeyCode::Enter));
+        settle(&mut app);
         assert!(tmp.path().join("new.txt").is_file());
         assert_eq!(app.selected_entry().unwrap().name, "new.txt");
         assert!(app.modal.is_none());
@@ -1412,6 +1589,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('a')));
         type_text(&mut app, "subdir/");
         app.handle_key(key(KeyCode::Enter));
+        settle(&mut app);
         assert!(tmp.path().join("subdir").is_dir());
         assert_eq!(app.selected_entry().unwrap().name, "subdir");
     }
@@ -1420,7 +1598,7 @@ mod tests {
     fn rename_uses_prefilled_modal_and_ctrl_u_clear() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("old.txt"), b"x").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
 
         app.handle_key(key(KeyCode::Char('r')));
         match &app.modal {
@@ -1430,6 +1608,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_text(&mut app, "new.txt");
         app.handle_key(key(KeyCode::Enter));
+        settle(&mut app);
         assert!(!tmp.path().join("old.txt").exists());
         assert!(tmp.path().join("new.txt").is_file());
         assert_eq!(app.selected_entry().unwrap().name, "new.txt");
@@ -1441,7 +1620,7 @@ mod tests {
         fs::create_dir(tmp.path().join("dest1")).unwrap();
         fs::create_dir(tmp.path().join("dest2")).unwrap();
         fs::write(tmp.path().join("file.txt"), b"data").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
 
         // Copy file.txt into dest1.
         app.select_last();
@@ -1450,14 +1629,20 @@ mod tests {
         assert!(matches!(app.clipboard, Some(Clipboard::Copy(_))));
         app.select_first();
         app.handle_key(key(KeyCode::Char('l')));
-        assert_eq!(app.cwd, normalize(&tmp.path().join("dest1")));
+        settle(&mut app);
+        assert_eq!(
+            app.cwd,
+            crate::fs::normalize_path(&tmp.path().join("dest1"))
+        );
         app.handle_key(key(KeyCode::Char('p')));
+        settle(&mut app);
         assert!(tmp.path().join("dest1").join("file.txt").is_file());
         assert!(tmp.path().join("file.txt").is_file());
         assert!(app.clipboard.is_none());
 
         // Move file.txt into dest2.
         app.handle_key(key(KeyCode::Char('h')));
+        settle(&mut app);
         app.select_last();
         assert_eq!(app.selected_entry().unwrap().name, "file.txt");
         app.handle_key(key(KeyCode::Char('d')));
@@ -1467,7 +1652,9 @@ mod tests {
         app.select_next();
         assert_eq!(app.selected_entry().unwrap().name, "dest2");
         app.handle_key(key(KeyCode::Char('l')));
+        settle(&mut app);
         app.handle_key(key(KeyCode::Char('p')));
+        settle(&mut app);
         assert!(!tmp.path().join("file.txt").exists());
         assert!(tmp.path().join("dest2").join("file.txt").is_file());
     }
@@ -1476,7 +1663,7 @@ mod tests {
     fn delete_requires_confirmation() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("doomed.txt"), b"x").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
 
         app.handle_key(key(KeyCode::Char('D')));
         assert!(matches!(app.modal, Some(ModalState::ConfirmDelete { .. })));
@@ -1486,6 +1673,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('D')));
         app.handle_key(key(KeyCode::Char('y')));
+        settle(&mut app);
         assert!(app.modal.is_none());
         assert!(!tmp.path().join("doomed.txt").exists());
         assert!(app.entries.is_empty());
@@ -1494,7 +1682,7 @@ mod tests {
     #[test]
     fn attached_worker_delivers_text_preview() {
         let tmp = fixture();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         let worker = PreviewWorker::spawn(PreviewRegistry::new());
         let results = worker.results().clone();
         app.attach_preview_worker(worker);
@@ -1531,7 +1719,7 @@ mod tests {
     fn pager_waiting_for_preview_gets_worker_content() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("notes.txt"), b"hello pager").unwrap();
-        let mut app = AppState::new(tmp.path());
+        let mut app = settled_app(tmp.path());
         let worker = PreviewWorker::spawn(PreviewRegistry::new());
         let results = worker.results().clone();
         app.attach_preview_worker(worker);
@@ -1558,5 +1746,84 @@ mod tests {
             }
             _ => panic!("expected pager view"),
         }
+    }
+
+    #[test]
+    fn fs_change_refreshes_listing_and_preserves_selection() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("alpha.txt"), b"a").unwrap();
+        fs::write(tmp.path().join("beta.txt"), b"b").unwrap();
+        let mut app = settled_app(tmp.path());
+        app.select_next();
+        assert_eq!(app.selected_entry().unwrap().name, "beta.txt");
+
+        fs::write(tmp.path().join("gamma.txt"), b"c").unwrap();
+        assert!(app.apply_fs_change(FsChange));
+        settle(&mut app);
+        assert_eq!(app.selected_entry().unwrap().name, "beta.txt");
+        assert!(app.entries.iter().any(|entry| entry.name == "gamma.txt"));
+    }
+
+    #[test]
+    fn read_only_directory_error_is_non_fatal() {
+        let tmp = TempDir::new().unwrap();
+        let read_only = tmp.path().join("read_only");
+        fs::create_dir(&read_only).unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = read_only.join("probe");
+        let writable = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok();
+        if let Ok(()) = fs::remove_file(&probe) {}
+
+        if !writable {
+            let mut app = settled_app(&read_only);
+            app.handle_key(key(KeyCode::Char('a')));
+            type_text(&mut app, "new.txt");
+            app.handle_key(key(KeyCode::Enter));
+            settle(&mut app);
+            assert!(app.modal.is_none());
+            assert!(app.status_error.is_some());
+            assert!(app.entries.is_empty());
+        }
+
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn special_files_and_broken_symlinks_are_safe() {
+        let tmp = TempDir::new().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(tmp.path().join("sock")).unwrap();
+        std::os::unix::fs::symlink("missing", tmp.path().join("broken.png")).unwrap();
+        let mut app = settled_app(tmp.path());
+
+        let sock_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "sock")
+            .unwrap();
+        assert!(app.entries[sock_index].is_special);
+        app.selected = sock_index;
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+        match &app.modal {
+            Some(ModalState::Metadata { info, note }) => {
+                assert_eq!(info.kind, FileKind::Special.label());
+                assert!(note.contains("Special file"));
+            }
+            other => panic!("expected metadata modal, got {other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+
+        let broken_index = app
+            .entries
+            .iter()
+            .position(|entry| entry.name == "broken.png")
+            .unwrap();
+        assert!(app.entries[broken_index].is_symlink);
+        app.selected = broken_index;
+        assert!(!app.enter_selected());
+        drop(listener);
     }
 }

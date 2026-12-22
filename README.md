@@ -21,6 +21,10 @@ desktop openers (`xdg-open`, `open`, etc.).
   suspended.
 - **Binary / PDF / archive / other** — shows a metadata overlay with a terminal-only
   notice. Built-in hex, PDF, and archive viewers are planned for Milestone 9.
+- **Special files** (FIFOs, sockets, device nodes) — content previews are skipped;
+  entering shows metadata.
+
+External filesystem changes refresh the current and parent listings automatically.
 
 ## Navigation and file keys
 

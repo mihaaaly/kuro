@@ -1,12 +1,14 @@
-//! Background preview worker with generation-ID cancellation and an LRU cache.
+//! Background preview worker with generation-ID cancellation, coalescing,
+//! bounded channels, and an LRU cache.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use lru::LruCache;
 use ratatui::layout::Size;
 
@@ -18,6 +20,8 @@ use super::{PreviewContent, PreviewContext, PreviewRegistry};
 
 /// Combined budget for cached text and directory previews.
 pub const PREVIEW_CACHE_CAPACITY: usize = 32;
+/// Maximum number of completed results buffered before backpressure applies.
+pub const PREVIEW_RESULT_CAPACITY: usize = 8;
 
 /// A completed preview tagged with the generation that requested it.
 #[derive(Debug, Clone)]
@@ -40,6 +44,15 @@ pub struct ViewerRenderResult {
 pub enum WorkerResult {
     Preview(PreviewResult),
     Viewer(Box<ViewerRenderResult>),
+}
+
+impl WorkerResult {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Preview(result) => result.generation,
+            Self::Viewer(result) => result.generation,
+        }
+    }
 }
 
 enum WorkerRequest {
@@ -65,38 +78,54 @@ impl WorkerRequest {
 
 /// Handle to the preview worker thread.
 pub struct PreviewWorker {
-    request_tx: Sender<WorkerRequest>,
+    request_slot: Arc<Mutex<Option<WorkerRequest>>>,
+    wake_tx: Option<Sender<()>>,
     result_rx: Receiver<WorkerResult>,
+    _result_tx_keepalive: Sender<WorkerResult>,
     current_generation: Arc<AtomicU64>,
     cache_epoch: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl PreviewWorker {
-    /// Spawns the worker thread with the default preview registry.
+    /// Spawns the worker thread with the supplied preview registry.
     pub fn spawn(registry: PreviewRegistry) -> Self {
-        let (request_tx, request_rx) = unbounded();
-        let (result_tx, result_rx) = unbounded();
+        let (wake_tx, wake_rx) = bounded::<()>(1);
+        let (result_tx, result_rx) = bounded::<WorkerResult>(PREVIEW_RESULT_CAPACITY);
+        let result_tx_keepalive = result_tx.clone();
+        let request_slot = Arc::new(Mutex::new(None));
         let current_generation = Arc::new(AtomicU64::new(0));
-        let worker_generation = Arc::clone(&current_generation);
         let cache_epoch = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let thread_slot = Arc::clone(&request_slot);
+        let worker_generation = Arc::clone(&current_generation);
         let worker_epoch = Arc::clone(&cache_epoch);
-        thread::Builder::new()
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
             .name("preview-worker".into())
             .spawn(move || {
                 worker_loop(
                     registry,
-                    request_rx,
+                    wake_rx,
+                    thread_slot,
                     result_tx,
                     worker_generation,
                     worker_epoch,
+                    thread_stop,
                 )
             })
             .expect("failed to spawn preview worker thread");
         Self {
-            request_tx,
+            request_slot,
+            wake_tx: Some(wake_tx),
             result_rx,
+            _result_tx_keepalive: result_tx_keepalive,
             current_generation,
             cache_epoch,
+            stop,
+            handle: Some(handle),
         }
     }
 
@@ -108,10 +137,10 @@ impl PreviewWorker {
 
     /// Queues a preview request with the current preview pane cell size and
     /// returns its generation ID. Any previously outstanding generation
-    /// becomes stale.
+    /// becomes stale and queued superseded requests are coalesced.
     pub fn request_with_size(&self, entry: &FileEntry, image_size: Size) -> u64 {
         let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.request_tx.send(WorkerRequest::Preview {
+        self.queue_request(WorkerRequest::Preview {
             generation,
             entry: entry.clone(),
             image_size,
@@ -122,7 +151,7 @@ impl PreviewWorker {
     /// Queues a fullscreen viewer render and returns its generation ID.
     pub fn request_viewer(&self, path: &Path, params: ViewerRenderParams) -> u64 {
         let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.request_tx.send(WorkerRequest::Viewer {
+        self.queue_request(WorkerRequest::Viewer {
             generation,
             path: path.to_path_buf(),
             params,
@@ -130,9 +159,30 @@ impl PreviewWorker {
         generation
     }
 
+    fn queue_request(&self, request: WorkerRequest) {
+        {
+            let mut slot = self
+                .request_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(request);
+        }
+        if let Some(wake_tx) = &self.wake_tx {
+            let _ = wake_tx.try_send(());
+        }
+    }
+
     /// Invalidates all outstanding work and returns the new generation ID.
     pub fn cancel_pending(&self) -> u64 {
-        self.current_generation.fetch_add(1, Ordering::SeqCst) + 1
+        let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut slot = self
+                .request_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = None;
+        }
+        generation
     }
 
     /// Drops all cached previews on the next request, used after filesystem
@@ -145,14 +195,49 @@ impl PreviewWorker {
     pub fn results(&self) -> &Receiver<WorkerResult> {
         &self.result_rx
     }
+
+    /// Stops the worker thread and waits for it to exit.
+    pub fn shutdown(&mut self) {
+        if self.handle.is_none() {
+            return;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        {
+            let mut slot = self
+                .request_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = None;
+        }
+        self.wake_tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PreviewWorker {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.stop.store(true, Ordering::SeqCst);
+            self.wake_tx.take();
+            if let Some(handle) = self.handle.take() {
+                drop(handle);
+            }
+        } else {
+            self.shutdown();
+        }
+    }
 }
 
 fn worker_loop(
     registry: PreviewRegistry,
-    request_rx: Receiver<WorkerRequest>,
+    wake_rx: Receiver<()>,
+    request_slot: Arc<Mutex<Option<WorkerRequest>>>,
     result_tx: Sender<WorkerResult>,
     current_generation: Arc<AtomicU64>,
     cache_epoch: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
 ) {
     let image_previewer = registry.image_previewer();
     let classifier = Classifier::new();
@@ -160,85 +245,112 @@ fn worker_loop(
         LruCache::new(NonZeroUsize::new(PREVIEW_CACHE_CAPACITY).expect("non-zero capacity"));
     let mut seen_epoch = cache_epoch.load(Ordering::SeqCst);
 
-    while let Ok(first) = request_rx.recv() {
-        // Collapse queued requests to the newest one so fast navigation does
-        // not work through obsolete selections.
-        let mut request = first;
-        while let Ok(newer) = request_rx.try_recv() {
-            request = newer;
+    while wake_rx.recv().is_ok() {
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
-        let generation = request.generation();
-        if generation != current_generation.load(Ordering::SeqCst) {
-            continue;
-        }
+        loop {
+            let request = {
+                let mut slot = request_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.take()
+            };
+            let Some(request) = request else {
+                break;
+            };
+            let generation = request.generation();
+            if generation != current_generation.load(Ordering::SeqCst) {
+                continue;
+            }
 
-        let epoch = cache_epoch.load(Ordering::SeqCst);
-        if epoch != seen_epoch {
-            cache.clear();
-            classifier.clear();
-            image_previewer.clear_decoded();
-            seen_epoch = epoch;
-        }
+            let epoch = cache_epoch.load(Ordering::SeqCst);
+            if epoch != seen_epoch {
+                cache.clear();
+                classifier.clear();
+                image_previewer.clear_decoded();
+                seen_epoch = epoch;
+            }
 
-        match request {
-            WorkerRequest::Preview {
-                generation,
-                entry,
-                image_size,
-            } => {
-                let key = entry.path.clone();
-                let kind = classifier.classify(&entry);
-                let content = match cache.get(&key) {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let ctx = PreviewContext { image_size };
-                        let content = registry.preview_with_context(&entry, &ctx);
-                        // Drop the in-flight result if a newer request arrived
-                        // while it was being computed.
-                        if generation != current_generation.load(Ordering::SeqCst) {
-                            continue;
+            match request {
+                WorkerRequest::Preview {
+                    generation,
+                    entry,
+                    image_size,
+                } => {
+                    let key = entry.path.clone();
+                    let kind = classifier.classify(&entry);
+                    let content = match cache.get(&key) {
+                        Some(cached) => cached.clone(),
+                        None => {
+                            let ctx = PreviewContext { image_size };
+                            let content = registry.preview_with_context(&entry, &ctx);
+                            // Drop the in-flight result if a newer request
+                            // arrived or the cache was invalidated.
+                            if generation != current_generation.load(Ordering::SeqCst)
+                                || cache_epoch.load(Ordering::SeqCst) != epoch
+                            {
+                                continue;
+                            }
+                            if content.is_cacheable() {
+                                cache.put(key, content.clone());
+                            }
+                            content
                         }
-                        if content.is_cacheable() {
-                            cache.put(key, content.clone());
-                        }
-                        content
+                    };
+
+                    if generation != current_generation.load(Ordering::SeqCst) {
+                        continue;
                     }
-                };
-
-                if generation != current_generation.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if result_tx
-                    .send(WorkerResult::Preview(PreviewResult {
+                    let result = WorkerResult::Preview(PreviewResult {
                         generation,
                         content,
                         kind,
-                    }))
-                    .is_err()
-                {
-                    break;
+                    });
+                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                        return;
+                    }
                 }
-            }
-            WorkerRequest::Viewer {
-                generation,
-                path,
-                params,
-            } => {
-                let result = image_previewer.render_viewer(&path, &params);
-                if generation != current_generation.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if result_tx
-                    .send(WorkerResult::Viewer(Box::new(ViewerRenderResult {
+                WorkerRequest::Viewer {
+                    generation,
+                    path,
+                    params,
+                } => {
+                    let result = image_previewer.render_viewer(&path, &params);
+                    if generation != current_generation.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let result = WorkerResult::Viewer(Box::new(ViewerRenderResult {
                         generation,
                         path,
                         result,
-                    })))
-                    .is_err()
-                {
-                    break;
+                    }));
+                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                        return;
+                    }
                 }
             }
+        }
+    }
+}
+
+fn send_worker_result(
+    result_tx: &Sender<WorkerResult>,
+    mut message: WorkerResult,
+    stop: &AtomicBool,
+    current_generation: &AtomicU64,
+) -> bool {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        if message.generation() != current_generation.load(Ordering::SeqCst) {
+            return true;
+        }
+        match result_tx.send_timeout(message, Duration::from_millis(25)) {
+            Ok(()) => return true,
+            Err(SendTimeoutError::Timeout(returned)) => message = returned,
+            Err(SendTimeoutError::Disconnected(_)) => return false,
         }
     }
 }
@@ -261,6 +373,8 @@ mod tests {
             is_dir: false,
             size: 0,
             mode: 0o644,
+            is_symlink: false,
+            is_special: false,
         }
     }
 

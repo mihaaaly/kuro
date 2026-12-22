@@ -1,11 +1,18 @@
 //! Directory reading, sorting, and file entry model.
 
+pub mod dir;
 pub mod ops;
+pub mod watcher;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Maximum number of symlink hops followed while collecting entry metadata.
+/// Keeps metadata traversal bounded on hostile or cyclic symlink trees.
+pub const MAX_SYMLINK_HOPS: usize = 16;
 
 /// A single entry in a directory listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +23,11 @@ pub struct FileEntry {
     pub size: u64,
     /// Unix permission bits (mode & 0o7777).
     pub mode: u32,
+    /// True when the directory entry itself is a symbolic link.
+    pub is_symlink: bool,
+    /// True for FIFOs, sockets, and device nodes (or symlinks resolving to
+    /// one). Content previews must be skipped for these.
+    pub is_special: bool,
 }
 
 impl FileEntry {
@@ -23,6 +35,18 @@ impl FileEntry {
     pub fn permissions_string(&self) -> String {
         format_permissions(self.mode)
     }
+}
+
+/// Result of reading a directory, including non-fatal per-entry errors.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirListing {
+    pub entries: Vec<FileEntry>,
+    /// Entries of the parent directory, populated by directory snapshots.
+    pub parent_entries: Vec<FileEntry>,
+    /// Number of entries or iterator items that could not be read.
+    pub unreadable_entries: usize,
+    /// First error message encountered while reading individual entries.
+    pub first_error: Option<String>,
 }
 
 /// Formats the low Unix permission bits as a 9-character `rwxrwxrwx` string.
@@ -53,43 +77,151 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Resolves `path` to an absolute canonical path when possible, falling back
+/// to an absolute lexical path. May perform filesystem IO and is intended for
+/// worker threads and tests.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            lexical_normalize(path)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| lexical_normalize(&cwd.join(path)))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    })
+}
+
+/// Purely lexical path normalization (`.` and `..` components only, no IO).
+pub fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | None => {
+                    if !path.is_absolute() {
+                        out.push(Component::ParentDir.as_os_str());
+                    }
+                }
+                _ => out.push(Component::ParentDir.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 /// Reads `path`, filters hidden entries unless `show_hidden` is set, and sorts
 /// the result with directories first, then case-insensitive alphabetical.
 pub fn read_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<FileEntry>> {
-    let mut entries = Vec::new();
+    read_dir_detailed(path, show_hidden).map(|listing| listing.entries)
+}
+
+/// Reads `path` like [`read_dir`], collecting per-entry errors instead of
+/// aborting the whole listing. Opening the directory itself still fails with
+/// an error.
+pub fn read_dir_detailed(path: &Path, show_hidden: bool) -> io::Result<DirListing> {
+    let mut listing = DirListing::default();
     for dir_entry in fs::read_dir(path)? {
         let dir_entry = match dir_entry {
             Ok(entry) => entry,
-            Err(_) => continue,
+            Err(err) => {
+                listing.unreadable_entries += 1;
+                listing.first_error.get_or_insert_with(|| err.to_string());
+                continue;
+            }
         };
         let name = dir_entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
         let entry_path = dir_entry.path();
-        // Follow symlinks so links to directories are navigable; fall back to
-        // the symlink's own metadata if the target is unreachable.
-        let metadata = fs::metadata(&entry_path)
-            .or_else(|_| dir_entry.metadata())
-            .ok();
-        let (is_dir, size, mode) = match metadata {
-            Some(meta) => (
-                meta.is_dir(),
-                if meta.is_dir() { 0 } else { meta.len() },
-                meta.permissions().mode() & 0o7777,
-            ),
-            None => (false, 0, 0),
+        let lmeta = match fs::symlink_metadata(&entry_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                listing.unreadable_entries += 1;
+                listing.first_error.get_or_insert_with(|| err.to_string());
+                listing.entries.push(FileEntry {
+                    name,
+                    path: entry_path,
+                    is_dir: false,
+                    size: 0,
+                    mode: 0,
+                    is_symlink: false,
+                    is_special: false,
+                });
+                continue;
+            }
         };
-        entries.push(FileEntry {
+        let is_symlink = lmeta.file_type().is_symlink();
+        let (is_dir, size, mode, is_special) = match resolve_metadata(&entry_path, &lmeta) {
+            Ok(meta) => {
+                let is_dir = meta.is_dir();
+                let file_type = meta.file_type();
+                let is_special = !file_type.is_file() && !file_type.is_dir();
+                (
+                    is_dir,
+                    if is_dir { 0 } else { meta.len() },
+                    meta.permissions().mode() & 0o7777,
+                    is_special,
+                )
+            }
+            // Broken symlinks and symlink cycles fall back to the link's own
+            // metadata and are never treated as special content sources.
+            Err(_) => (false, 0, lmeta.permissions().mode() & 0o7777, false),
+        };
+        listing.entries.push(FileEntry {
             name,
             path: entry_path,
             is_dir,
             size,
             mode,
+            is_symlink,
+            is_special,
         });
     }
-    sort_entries(&mut entries);
-    Ok(entries)
+    sort_entries(&mut listing.entries);
+    Ok(listing)
+}
+
+/// Resolves entry metadata, following symlinks with a bounded hop count and
+/// cycle detection. Non-symlinks return their metadata unchanged.
+fn resolve_metadata(path: &Path, lmeta: &fs::Metadata) -> io::Result<fs::Metadata> {
+    if !lmeta.file_type().is_symlink() {
+        return Ok(lmeta.clone());
+    }
+    let mut current = lexical_normalize(path);
+    let mut visited = HashSet::new();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let meta = fs::symlink_metadata(&current)?;
+        if !meta.file_type().is_symlink() {
+            return Ok(meta);
+        }
+        if !visited.insert(current.clone()) {
+            return Err(io::Error::other("symlink cycle detected"));
+        }
+        let target = fs::read_link(&current)?;
+        let next = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .join(target)
+        };
+        current = lexical_normalize(&next);
+    }
+    Err(io::Error::other(format!(
+        "too many symlink hops (max {MAX_SYMLINK_HOPS})"
+    )))
 }
 
 /// Sorts entries in place: directories first, then case-insensitive
@@ -106,6 +238,8 @@ pub fn sort_entries(entries: &mut [FileEntry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
     use tempfile::TempDir;
 
     fn entry(name: &str, is_dir: bool) -> FileEntry {
@@ -115,6 +249,8 @@ mod tests {
             is_dir,
             size: 0,
             mode: 0o644,
+            is_symlink: false,
+            is_special: false,
         }
     }
 
@@ -146,6 +282,8 @@ mod tests {
         assert!(visible[0].is_dir);
         assert!(!visible[2].is_dir);
         assert_eq!(visible[2].size, 5);
+        assert!(!visible[2].is_symlink);
+        assert!(!visible[2].is_special);
 
         let all = read_dir(tmp.path(), true).unwrap();
         let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
@@ -166,5 +304,92 @@ mod tests {
         assert_eq!(format_permissions(0o000), "---------");
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.5 KB");
+    }
+
+    #[test]
+    fn lexical_normalize_resolves_dots_without_touching_disk() {
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(lexical_normalize(Path::new("/../a")), PathBuf::from("/a"));
+        assert_eq!(lexical_normalize(Path::new("a/./b/..")), PathBuf::from("a"));
+        assert_eq!(lexical_normalize(Path::new("..")), PathBuf::from(".."));
+    }
+
+    #[test]
+    fn detects_sockets_as_special_files() {
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("sock");
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let listing = read_dir_detailed(tmp.path(), false).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        let sock = &listing.entries[0];
+        assert_eq!(sock.name, "sock");
+        assert!(sock.is_special);
+        assert!(!sock.is_dir);
+    }
+
+    #[test]
+    fn broken_symlinks_and_cycles_are_listed_safely() {
+        let tmp = TempDir::new().unwrap();
+        symlink("missing-target", tmp.path().join("broken")).unwrap();
+        symlink("cycle_b", tmp.path().join("cycle_a")).unwrap();
+        symlink("cycle_a", tmp.path().join("cycle_b")).unwrap();
+        symlink(
+            std::iter::repeat_n("hop/", MAX_SYMLINK_HOPS + 4)
+                .collect::<String>()
+                .trim_end_matches('/'),
+            tmp.path().join("long_chain"),
+        )
+        .unwrap();
+
+        let listing = read_dir_detailed(tmp.path(), false).unwrap();
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["broken", "cycle_a", "cycle_b", "long_chain"]);
+        for entry in &listing.entries {
+            assert!(entry.is_symlink);
+            assert!(!entry.is_dir);
+            assert!(!entry.is_special);
+        }
+        assert_eq!(listing.unreadable_entries, 0);
+    }
+
+    #[test]
+    fn symlink_to_directory_is_navigable() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("real")).unwrap();
+        symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
+        let listing = read_dir_detailed(tmp.path(), false).unwrap();
+        let link = listing.entries.iter().find(|e| e.name == "link").unwrap();
+        assert!(link.is_dir);
+        assert!(link.is_symlink);
+    }
+
+    #[test]
+    fn symlink_metadata_traversal_is_capped() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("real.txt"), b"data").unwrap();
+        let total = MAX_SYMLINK_HOPS + 2;
+        for index in (0..total).rev() {
+            let target = if index + 1 == total {
+                "real.txt".to_string()
+            } else {
+                format!("link_{:03}", index + 1)
+            };
+            symlink(&target, tmp.path().join(format!("link_{index:03}"))).unwrap();
+        }
+
+        let longest = tmp.path().join("link_000");
+        let lmeta = fs::symlink_metadata(&longest).unwrap();
+        assert!(resolve_metadata(&longest, &lmeta).is_err());
+
+        let short = tmp.path().join(format!("link_{:03}", total - 1));
+        let smeta = fs::symlink_metadata(&short).unwrap();
+        assert!(resolve_metadata(&short, &smeta).unwrap().is_file());
+
+        let listing = read_dir_detailed(tmp.path(), false).unwrap();
+        assert_eq!(listing.entries.len(), total + 1);
+        assert!(listing.entries.iter().all(|entry| !entry.is_dir));
     }
 }

@@ -8,7 +8,7 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–5):**
+**Completed (Milestones 1–6):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
@@ -18,6 +18,11 @@ inside the TUI's terminal.
   (zoom/pan/rotate/EXIF/orientation/size caps), read-only pager fallback, executable
   confirmation + terminal run, metadata overlays; GUI opener path removed.
 - Robust terminal suspension/restore without DSR queries; bounded 250 ms capability probe.
+- Async filesystem core: generation-cancelled directory worker pool with request
+  coalescing and bounded channels, debounced `notify` watcher refreshing listings and
+  invalidating previews, safe special-file/broken-symlink handling with capped symlink
+  traversal, panic/signal terminal restore, shared suspend/resume helpers, and clean
+  worker/input-thread shutdown.
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.
