@@ -12,16 +12,32 @@ use ratatui::widgets::Paragraph;
 use crate::app::AppState;
 use crate::fs;
 
-/// Renders the full application frame: three columns plus a bottom status bar.
-pub fn render(frame: &mut Frame, app: &AppState) {
+/// Splits a terminal area into the three columns plus the status bar.
+fn split_areas(area: Rect) -> (Rect, Rect, Rect, Rect) {
     let [main_area, status_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let [parent_area, current_area, preview_area] = Layout::horizontal([
         Constraint::Percentage(25),
         Constraint::Percentage(35),
         Constraint::Percentage(40),
     ])
     .areas(main_area);
+    (parent_area, current_area, preview_area, status_area)
+}
+
+/// Area inside the preview pane's borders, used to size image previews.
+pub fn preview_inner_area(terminal_area: Rect) -> Rect {
+    let (_, _, preview_area, _) = split_areas(terminal_area);
+    let x = preview_area.x.saturating_add(1);
+    let y = preview_area.y.saturating_add(1);
+    let width = preview_area.width.saturating_sub(2);
+    let height = preview_area.height.saturating_sub(2);
+    Rect::new(x, y, width, height)
+}
+
+/// Renders the full application frame: three columns plus a bottom status bar.
+pub fn render(frame: &mut Frame, app: &AppState) {
+    let (parent_area, current_area, preview_area, status_area) = split_areas(frame.area());
 
     list::render(
         frame,

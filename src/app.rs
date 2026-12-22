@@ -4,9 +4,11 @@ use std::fs as stdfs;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Rect, Size};
 
 use crate::fs::{self, FileEntry};
 use crate::preview::PreviewContent;
+use crate::preview::image;
 use crate::preview::worker::{PreviewResult, PreviewWorker};
 
 /// What the main loop should do after a key press.
@@ -30,6 +32,7 @@ pub struct AppState {
     pub preview_scroll: u16,
     /// Path of the entry the current preview (or pending request) belongs to.
     pub preview_target: Option<PathBuf>,
+    pub terminal_width: u16,
     pub terminal_height: u16,
     worker: Option<PreviewWorker>,
 }
@@ -50,6 +53,7 @@ impl AppState {
             preview_generation: 0,
             preview_scroll: 0,
             preview_target: None,
+            terminal_width: 80,
             terminal_height: 24,
             worker: None,
         };
@@ -87,10 +91,27 @@ impl AppState {
         true
     }
 
-    /// Updates the cached terminal height (used for half-page scrolling).
-    pub fn set_terminal_height(&mut self, height: u16) {
+    /// Updates the cached terminal size and refreshes an active image preview
+    /// when the pane dimensions changed.
+    pub fn set_terminal_size(&mut self, width: u16, height: u16) {
+        let changed = width != self.terminal_width || height != self.terminal_height;
+        self.terminal_width = width;
         self.terminal_height = height;
         self.preview_scroll = self.preview_scroll.min(self.max_preview_scroll());
+        if changed
+            && self
+                .selected_entry()
+                .is_some_and(|entry| image::is_supported_image_path(&entry.path))
+        {
+            self.preview_target = None;
+            self.request_preview();
+        }
+    }
+
+    fn preview_image_size(&self) -> Size {
+        let area = Rect::new(0, 0, self.terminal_width, self.terminal_height);
+        let inner = crate::ui::preview_inner_area(area);
+        Size::new(inner.width.max(1), inner.height.max(1))
     }
 
     /// Scrolls the preview pane by half a page.
@@ -269,7 +290,8 @@ impl AppState {
         };
         match target_entry {
             Some(entry) => {
-                self.preview_generation = worker.request(&entry);
+                self.preview_generation =
+                    worker.request_with_size(&entry, self.preview_image_size());
                 self.preview = PreviewContent::Loading;
             }
             None => {
@@ -446,7 +468,7 @@ mod tests {
             lines: (0..100).map(|i| Line::raw(format!("line {i}"))).collect(),
             truncated: false,
         };
-        app.set_terminal_height(25); // inner height 22 -> step 11, max scroll 78
+        app.set_terminal_size(app.terminal_width, 25); // inner height 22 -> step 11, max scroll 78
         assert_eq!(app.max_preview_scroll(), 78);
 
         let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);

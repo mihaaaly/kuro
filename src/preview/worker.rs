@@ -8,10 +8,11 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use lru::LruCache;
+use ratatui::layout::Size;
 
 use crate::fs::FileEntry;
 
-use super::{PreviewContent, PreviewRegistry};
+use super::{PreviewContent, PreviewContext, PreviewRegistry};
 
 /// Combined budget for cached text and directory previews.
 pub const PREVIEW_CACHE_CAPACITY: usize = 32;
@@ -26,6 +27,7 @@ pub struct PreviewResult {
 struct PreviewRequest {
     generation: u64,
     entry: FileEntry,
+    image_size: Size,
 }
 
 /// Handle to the preview worker thread.
@@ -53,13 +55,21 @@ impl PreviewWorker {
         }
     }
 
-    /// Queues a preview request and returns its generation ID. Any previously
-    /// outstanding generation becomes stale.
+    /// Queues a preview request using the default preview pane size.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request(&self, entry: &FileEntry) -> u64 {
+        self.request_with_size(entry, PreviewContext::default().image_size)
+    }
+
+    /// Queues a preview request with the current preview pane cell size and
+    /// returns its generation ID. Any previously outstanding generation
+    /// becomes stale.
+    pub fn request_with_size(&self, entry: &FileEntry, image_size: Size) -> u64 {
         let generation = self.current_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.request_tx.send(PreviewRequest {
             generation,
             entry: entry.clone(),
+            image_size,
         });
         generation
     }
@@ -100,13 +110,18 @@ fn worker_loop(
         let content = match cache.get(&key) {
             Some(cached) => cached.clone(),
             None => {
-                let content = registry.preview(&request.entry);
+                let ctx = PreviewContext {
+                    image_size: request.image_size,
+                };
+                let content = registry.preview_with_context(&request.entry, &ctx);
                 // Drop the in-flight result if a newer request arrived while
                 // it was being computed.
                 if generation != current_generation.load(Ordering::SeqCst) {
                     continue;
                 }
-                cache.put(key, content.clone());
+                if content.is_cacheable() {
+                    cache.put(key, content.clone());
+                }
                 content
             }
         };

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use crossbeam_channel::Receiver;
 use ratatui::DefaultTerminal;
+use ratatui_image::picker::Picker;
 
 use crate::app::{Action, AppState};
 use crate::event::AppEvent;
@@ -22,9 +23,10 @@ fn main() -> io::Result<()> {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let mut app = AppState::new(&start);
     let mut terminal = ratatui::try_init()?;
-    let result = run(&mut terminal, &mut app);
+    let result = run(&mut terminal, &mut app, picker);
     ratatui::restore();
     result
 }
@@ -34,10 +36,11 @@ enum Flow {
     Quit,
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut AppState) -> io::Result<()> {
-    app.set_terminal_height(terminal.size()?.height);
+fn run(terminal: &mut DefaultTerminal, app: &mut AppState, picker: Picker) -> io::Result<()> {
+    let size = terminal.size()?;
+    app.set_terminal_size(size.width, size.height);
     let input_rx = event::spawn_input_thread()?;
-    let worker = PreviewWorker::spawn(PreviewRegistry::new());
+    let worker = PreviewWorker::spawn(PreviewRegistry::with_picker(picker));
     let result_rx = worker.results().clone();
     app.attach_preview_worker(worker);
 
@@ -65,8 +68,8 @@ fn wait_for_update(
                         Flow::Continue
                     };
                 }
-                Ok(AppEvent::Resize(_, height)) => {
-                    app.set_terminal_height(height);
+                Ok(AppEvent::Resize(width, height)) => {
+                    app.set_terminal_size(width, height);
                     return Flow::Continue;
                 }
                 Err(_) => return Flow::Quit,

@@ -1,17 +1,35 @@
 //! Preview abstraction: content model, previewer trait, and registry.
 
 pub mod dir;
+pub mod image;
 pub mod text;
 pub mod worker;
 
 use std::path::PathBuf;
 
+use ratatui::layout::Size;
 use ratatui::text::Line;
+use ratatui_image::picker::Picker;
 
 use crate::fs::FileEntry;
 
 /// Maximum number of entries rendered for a directory preview.
 pub const MAX_DIR_PREVIEW_ENTRIES: usize = 200;
+
+/// Context passed to previewers that need terminal pane dimensions.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewContext {
+    /// Inner cell size available in the preview pane.
+    pub image_size: Size,
+}
+
+impl Default for PreviewContext {
+    fn default() -> Self {
+        Self {
+            image_size: Size::new(80, 24),
+        }
+    }
+}
 
 /// Metadata shown for binary or otherwise un-previewable entries.
 #[derive(Debug, Clone)]
@@ -53,6 +71,7 @@ pub enum PreviewContent {
         truncated: bool,
     },
     Metadata(MetadataInfo),
+    Image(image::ImagePreview),
     Error(String),
 }
 
@@ -60,13 +79,19 @@ impl PreviewContent {
     /// Number of lines this content renders as, used to clamp scrolling.
     pub fn line_count(&self) -> usize {
         match self {
-            Self::Empty | Self::Loading | Self::Error(_) => 1,
+            Self::Empty | Self::Loading | Self::Image(_) | Self::Error(_) => 1,
             Self::Metadata(_) => 6,
             Self::Directory {
                 entries, truncated, ..
             } => entries.len() + usize::from(*truncated),
             Self::Text { lines, truncated } => lines.len() + usize::from(*truncated),
         }
+    }
+
+    /// Image previews depend on the current pane size and are cached by the
+    /// image previewer instead of the generic preview cache.
+    pub fn is_cacheable(&self) -> bool {
+        !matches!(self, Self::Image(_))
     }
 }
 
@@ -75,6 +100,11 @@ impl PreviewContent {
 pub trait Previewer: Send + Sync {
     fn can_handle(&self, entry: &FileEntry) -> bool;
     fn preview(&self, entry: &FileEntry) -> PreviewContent;
+
+    /// Variant of [`Previewer::preview`] that receives terminal geometry.
+    fn preview_with_context(&self, entry: &FileEntry, _ctx: &PreviewContext) -> PreviewContent {
+        self.preview(entry)
+    }
 }
 
 /// Ordered set of previewers; the first one that can handle an entry wins.
@@ -83,13 +113,19 @@ pub struct PreviewRegistry {
 }
 
 impl PreviewRegistry {
-    /// Default registry for milestone 2: directory and text previews.
+    /// Default registry using the halfblocks fallback protocol.
     pub fn new() -> Self {
+        Self::with_picker(Picker::halfblocks())
+    }
+
+    /// Registry with directory, image, and text previews.
+    pub fn with_picker(picker: Picker) -> Self {
         let mut registry = Self {
             previewers: Vec::new(),
         };
         // `register` inserts at the front, so add lower priority first.
         registry.register(Box::new(text::TextPreviewer::new()));
+        registry.register(Box::new(image::ImagePreviewer::new(picker)));
         registry.register(Box::new(dir::DirPreviewer));
         registry
     }
@@ -100,10 +136,16 @@ impl PreviewRegistry {
     }
 
     /// Produces preview content for `entry`, falling back to metadata.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn preview(&self, entry: &FileEntry) -> PreviewContent {
+        self.preview_with_context(entry, &PreviewContext::default())
+    }
+
+    /// Produces preview content for `entry` using terminal geometry.
+    pub fn preview_with_context(&self, entry: &FileEntry, ctx: &PreviewContext) -> PreviewContent {
         for previewer in &self.previewers {
             if previewer.can_handle(entry) {
-                return previewer.preview(entry);
+                return previewer.preview_with_context(entry, ctx);
             }
         }
         let kind = if entry.is_dir { "Directory" } else { "File" };
