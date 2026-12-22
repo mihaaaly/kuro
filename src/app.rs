@@ -6,16 +6,40 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Rect, Size};
 
-use crate::fs::{self, FileEntry};
+use crate::fs::{self, FileEntry, ops};
 use crate::preview::PreviewContent;
 use crate::preview::image;
 use crate::preview::worker::{PreviewResult, PreviewWorker};
+use crate::ui::modal::{InputPurpose, ModalState};
 
 /// What the main loop should do after a key press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Continue,
     Quit,
+    OpenEditor(PathBuf),
+}
+
+/// Pending file operation waiting to be pasted into another directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clipboard {
+    Copy(PathBuf),
+    Move(PathBuf),
+}
+
+impl Clipboard {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Copy(path) | Self::Move(path) => path,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Copy(_) => "copy",
+            Self::Move(_) => "move",
+        }
+    }
 }
 
 /// All UI-visible state of the file manager.
@@ -34,6 +58,8 @@ pub struct AppState {
     pub preview_target: Option<PathBuf>,
     pub terminal_width: u16,
     pub terminal_height: u16,
+    pub modal: Option<ModalState>,
+    pub clipboard: Option<Clipboard>,
     worker: Option<PreviewWorker>,
 }
 
@@ -55,6 +81,8 @@ impl AppState {
             preview_target: None,
             terminal_width: 80,
             terminal_height: 24,
+            modal: None,
+            clipboard: None,
             worker: None,
         };
         if !app.load_dir(start.clone(), None)
@@ -224,9 +252,16 @@ impl AppState {
         }
     }
 
-    /// Dispatches a key press to a navigation action.
+    /// Dispatches a key press to a navigation or file-operation action.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        if self.modal.is_some() {
+            return self.handle_modal_key(key);
+        }
+
         match key.code {
+            KeyCode::Esc => {
+                self.clipboard = None;
+            }
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Action::Quit;
@@ -242,15 +277,247 @@ impl AppState {
             KeyCode::Char('h') | KeyCode::Left => {
                 self.leave_to_parent();
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+            KeyCode::Char('l') | KeyCode::Right => {
                 self.enter_selected();
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = self.selected_entry() {
+                    if entry.is_dir {
+                        self.enter_selected();
+                    } else {
+                        return Action::OpenEditor(entry.path.clone());
+                    }
+                }
             }
             KeyCode::Char('g') => self.select_first(),
             KeyCode::Char('G') => self.select_last(),
             KeyCode::Char('.') => self.toggle_hidden(),
+            KeyCode::Char('a') => self.start_new_entry(),
+            KeyCode::Char('r') => self.start_rename(),
+            KeyCode::Char('y') => self.start_clipboard(false),
+            KeyCode::Char('d') => self.start_clipboard(true),
+            KeyCode::Char('p') => self.paste_clipboard(),
+            KeyCode::Char('D') => self.start_delete(),
             _ => {}
         }
         Action::Continue
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) -> Action {
+        let Some(modal) = self.modal.take() else {
+            return Action::Continue;
+        };
+        match modal {
+            ModalState::Input { purpose, mut value } => {
+                match key.code {
+                    KeyCode::Esc => return Action::Continue,
+                    KeyCode::Enter => {
+                        self.submit_input(purpose, &value);
+                        return Action::Continue;
+                    }
+                    KeyCode::Backspace => {
+                        value.pop();
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        value.clear();
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        value.push(c);
+                    }
+                    _ => {}
+                }
+                self.modal = Some(ModalState::Input { purpose, value });
+            }
+            ModalState::ConfirmDelete { path, name, is_dir } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_delete(&path),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+                _ => {
+                    self.modal = Some(ModalState::ConfirmDelete { path, name, is_dir });
+                }
+            },
+        }
+        Action::Continue
+    }
+
+    fn start_new_entry(&mut self) {
+        self.status_error = None;
+        self.modal = Some(ModalState::Input {
+            purpose: InputPurpose::NewEntry,
+            value: String::new(),
+        });
+    }
+
+    fn start_rename(&mut self) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        self.status_error = None;
+        self.modal = Some(ModalState::Input {
+            purpose: InputPurpose::Rename {
+                target: entry.path,
+                old_name: entry.name.clone(),
+            },
+            value: entry.name,
+        });
+    }
+
+    fn start_delete(&mut self) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        self.status_error = None;
+        self.modal = Some(ModalState::ConfirmDelete {
+            path: entry.path,
+            name: entry.name,
+            is_dir: entry.is_dir,
+        });
+    }
+
+    fn start_clipboard(&mut self, cut: bool) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let path = entry.path.clone();
+        self.clipboard = Some(if cut {
+            Clipboard::Move(path)
+        } else {
+            Clipboard::Copy(path)
+        });
+        self.status_error = None;
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(clipboard) = self.clipboard.clone() else {
+            return;
+        };
+        let source = clipboard.path().to_path_buf();
+        let Some(name) = source.file_name().map(|name| name.to_os_string()) else {
+            self.status_error = Some(format!("{}: invalid name", source.display()));
+            return;
+        };
+        let dest = self.cwd.join(&name);
+        let result = match clipboard {
+            Clipboard::Copy(_) => ops::copy(&source, &dest),
+            Clipboard::Move(_) => ops::move_entry(&source, &dest),
+        };
+        match result {
+            Ok(()) => {
+                self.clipboard = None;
+                self.status_error = None;
+                let name = name.to_string_lossy().into_owned();
+                self.reload_after_change(Some(&name));
+            }
+            Err(err) => {
+                self.status_error = Some(format!("{}: {err}", dest.display()));
+            }
+        }
+    }
+
+    fn submit_input(&mut self, purpose: InputPurpose, raw_value: &str) {
+        let value = raw_value.trim();
+        if value.is_empty() {
+            self.status_error = Some("Name cannot be empty".to_string());
+            return;
+        }
+        match purpose {
+            InputPurpose::NewEntry => {
+                let (name, is_dir) = match value.strip_suffix('/') {
+                    Some(stripped) => (stripped, true),
+                    None => (value, false),
+                };
+                if name.is_empty() || name.contains('/') {
+                    self.status_error = Some(format!("Invalid name: {raw_value}"));
+                    return;
+                }
+                let target = self.cwd.join(name);
+                let result = if is_dir {
+                    ops::create_dir(&target)
+                } else {
+                    ops::create_file(&target)
+                };
+                match result {
+                    Ok(()) => {
+                        self.status_error = None;
+                        self.reload_after_change(Some(name));
+                    }
+                    Err(err) => {
+                        self.status_error = Some(format!("{}: {err}", target.display()));
+                    }
+                }
+            }
+            InputPurpose::Rename { target, old_name } => {
+                if value.contains('/') {
+                    self.status_error = Some(format!("Invalid name: {raw_value}"));
+                    return;
+                }
+                if value == old_name {
+                    return;
+                }
+                let dest = target
+                    .parent()
+                    .map(|parent| parent.join(value))
+                    .unwrap_or_else(|| self.cwd.join(value));
+                match ops::rename(&target, &dest) {
+                    Ok(()) => {
+                        self.status_error = None;
+                        self.reload_after_change(Some(value));
+                    }
+                    Err(err) => {
+                        self.status_error = Some(format!("{}: {err}", target.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn confirm_delete(&mut self, path: &Path) {
+        match ops::delete(path) {
+            Ok(()) => {
+                if self
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(|clipboard| clipboard.path().starts_with(path))
+                {
+                    self.clipboard = None;
+                }
+                self.status_error = None;
+                self.reload_after_change(None);
+            }
+            Err(err) => {
+                self.status_error = Some(format!("{}: {err}", path.display()));
+            }
+        }
+    }
+
+    /// Reloads the current directory after external edits (e.g. `$EDITOR`).
+    pub fn reload_after_external_change(&mut self) {
+        self.reload_after_change(None);
+    }
+
+    fn reload_after_change(&mut self, select_name: Option<&str>) {
+        let desired = select_name
+            .map(str::to_string)
+            .or_else(|| self.selected_entry().map(|entry| entry.name.clone()));
+        if let Some(worker) = &self.worker {
+            worker.invalidate_all();
+        }
+        match fs::read_dir(&self.cwd, self.show_hidden) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.selected = desired
+                    .and_then(|name| self.entries.iter().position(|e| e.name == name))
+                    .unwrap_or_else(|| self.selected.min(self.entries.len().saturating_sub(1)));
+                self.refresh_parent();
+                self.status_error = None;
+                self.request_preview_force();
+            }
+            Err(err) => {
+                self.status_error = Some(format!("{}: {err}", self.cwd.display()));
+            }
+        }
     }
 
     fn load_dir(&mut self, target: PathBuf, select_name: Option<&str>) -> bool {
@@ -278,9 +545,18 @@ impl AppState {
     /// Requests a preview for the selected entry if the target changed.
     /// Identical targets keep their existing content and scroll position.
     fn request_preview(&mut self) {
+        self.request_preview_with_force(false);
+    }
+
+    fn request_preview_force(&mut self) {
+        self.preview_target = None;
+        self.request_preview_with_force(true);
+    }
+
+    fn request_preview_with_force(&mut self, force: bool) {
         let target_entry = self.selected_entry().cloned();
         let target_path = target_entry.as_ref().map(|entry| entry.path.clone());
-        if target_path == self.preview_target {
+        if !force && target_path == self.preview_target {
             return;
         }
         self.preview_target = target_path;
@@ -508,6 +784,119 @@ mod tests {
         };
         assert!(app.apply_preview_result(fresh));
         assert!(matches!(&app.preview, PreviewContent::Error(msg) if msg == "fresh"));
+    }
+
+    fn type_text(app: &mut AppState, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+    }
+
+    #[test]
+    fn enter_on_file_requests_editor() {
+        let tmp = fixture();
+        let mut app = AppState::new(tmp.path());
+        app.select_last();
+        let expected = app.selected_entry().unwrap().path.clone();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::OpenEditor(expected)
+        );
+    }
+
+    #[test]
+    fn create_file_and_directory_via_input_modal() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = AppState::new(tmp.path());
+
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(matches!(app.modal, Some(ModalState::Input { .. })));
+        type_text(&mut app, "new.txt");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(tmp.path().join("new.txt").is_file());
+        assert_eq!(app.selected_entry().unwrap().name, "new.txt");
+        assert!(app.modal.is_none());
+
+        app.handle_key(key(KeyCode::Char('a')));
+        type_text(&mut app, "subdir/");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(tmp.path().join("subdir").is_dir());
+        assert_eq!(app.selected_entry().unwrap().name, "subdir");
+    }
+
+    #[test]
+    fn rename_uses_prefilled_modal_and_ctrl_u_clear() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("old.txt"), b"x").unwrap();
+        let mut app = AppState::new(tmp.path());
+
+        app.handle_key(key(KeyCode::Char('r')));
+        match &app.modal {
+            Some(ModalState::Input { value, .. }) => assert_eq!(value, "old.txt"),
+            other => panic!("expected input modal, got {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "new.txt");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!tmp.path().join("old.txt").exists());
+        assert!(tmp.path().join("new.txt").is_file());
+        assert_eq!(app.selected_entry().unwrap().name, "new.txt");
+    }
+
+    #[test]
+    fn copy_and_move_clipboard_operations() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("dest1")).unwrap();
+        fs::create_dir(tmp.path().join("dest2")).unwrap();
+        fs::write(tmp.path().join("file.txt"), b"data").unwrap();
+        let mut app = AppState::new(tmp.path());
+
+        // Copy file.txt into dest1.
+        app.select_last();
+        assert_eq!(app.selected_entry().unwrap().name, "file.txt");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.clipboard, Some(Clipboard::Copy(_))));
+        app.select_first();
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.cwd, normalize(&tmp.path().join("dest1")));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert!(tmp.path().join("dest1").join("file.txt").is_file());
+        assert!(tmp.path().join("file.txt").is_file());
+        assert!(app.clipboard.is_none());
+
+        // Move file.txt into dest2.
+        app.handle_key(key(KeyCode::Char('h')));
+        app.select_last();
+        assert_eq!(app.selected_entry().unwrap().name, "file.txt");
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.clipboard, Some(Clipboard::Move(_))));
+        app.select_first();
+        assert_eq!(app.selected_entry().unwrap().name, "dest1");
+        app.select_next();
+        assert_eq!(app.selected_entry().unwrap().name, "dest2");
+        app.handle_key(key(KeyCode::Char('l')));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert!(!tmp.path().join("file.txt").exists());
+        assert!(tmp.path().join("dest2").join("file.txt").is_file());
+    }
+
+    #[test]
+    fn delete_requires_confirmation() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("doomed.txt"), b"x").unwrap();
+        let mut app = AppState::new(tmp.path());
+
+        app.handle_key(key(KeyCode::Char('D')));
+        assert!(matches!(app.modal, Some(ModalState::ConfirmDelete { .. })));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.modal.is_none());
+        assert!(tmp.path().join("doomed.txt").exists());
+
+        app.handle_key(key(KeyCode::Char('D')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.modal.is_none());
+        assert!(!tmp.path().join("doomed.txt").exists());
+        assert!(app.entries.is_empty());
     }
 
     #[test]

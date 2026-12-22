@@ -1,6 +1,7 @@
 //! 3-column layout, list panes, preview placeholder, and status bar.
 
 pub mod list;
+pub mod modal;
 pub mod preview;
 
 use ratatui::Frame;
@@ -60,6 +61,9 @@ pub fn render(frame: &mut Frame, app: &AppState) {
     );
     preview::render(frame, preview_area, app);
     render_status_bar(frame, status_area, app);
+    if let Some(modal) = &app.modal {
+        modal::render(frame, modal);
+    }
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -87,6 +91,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
+    if let Some(clipboard) = &app.clipboard {
+        let name = clipboard
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| clipboard.path().display().to_string());
+        spans.push(Span::raw(format!(" │ [{}: {name}]", clipboard.label())));
+    }
     if app.show_hidden {
         spans.push(Span::raw(" │ [hidden]"));
     }

@@ -35,6 +35,7 @@ pub struct PreviewWorker {
     request_tx: Sender<PreviewRequest>,
     result_rx: Receiver<PreviewResult>,
     current_generation: Arc<AtomicU64>,
+    cache_epoch: Arc<AtomicU64>,
 }
 
 impl PreviewWorker {
@@ -44,14 +45,25 @@ impl PreviewWorker {
         let (result_tx, result_rx) = unbounded();
         let current_generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&current_generation);
+        let cache_epoch = Arc::new(AtomicU64::new(0));
+        let worker_epoch = Arc::clone(&cache_epoch);
         thread::Builder::new()
             .name("preview-worker".into())
-            .spawn(move || worker_loop(registry, request_rx, result_tx, worker_generation))
+            .spawn(move || {
+                worker_loop(
+                    registry,
+                    request_rx,
+                    result_tx,
+                    worker_generation,
+                    worker_epoch,
+                )
+            })
             .expect("failed to spawn preview worker thread");
         Self {
             request_tx,
             result_rx,
             current_generation,
+            cache_epoch,
         }
     }
 
@@ -79,6 +91,12 @@ impl PreviewWorker {
         self.current_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Drops all cached previews on the next request, used after filesystem
+    /// mutations or external edits.
+    pub fn invalidate_all(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Channel on which completed, current-generation previews arrive.
     pub fn results(&self) -> &Receiver<PreviewResult> {
         &self.result_rx
@@ -90,9 +108,11 @@ fn worker_loop(
     request_rx: Receiver<PreviewRequest>,
     result_tx: Sender<PreviewResult>,
     current_generation: Arc<AtomicU64>,
+    cache_epoch: Arc<AtomicU64>,
 ) {
     let mut cache: LruCache<PathBuf, PreviewContent> =
         LruCache::new(NonZeroUsize::new(PREVIEW_CACHE_CAPACITY).expect("non-zero capacity"));
+    let mut seen_epoch = cache_epoch.load(Ordering::SeqCst);
 
     while let Ok(first) = request_rx.recv() {
         // Collapse queued requests to the newest one so fast navigation does
@@ -104,6 +124,12 @@ fn worker_loop(
         let generation = request.generation;
         if generation != current_generation.load(Ordering::SeqCst) {
             continue;
+        }
+
+        let epoch = cache_epoch.load(Ordering::SeqCst);
+        if epoch != seen_epoch {
+            cache.clear();
+            seen_epoch = epoch;
         }
 
         let key = request.entry.path.clone();

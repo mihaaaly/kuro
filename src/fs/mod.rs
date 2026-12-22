@@ -1,5 +1,7 @@
 //! Directory reading, sorting, and file entry model.
 
+pub mod ops;
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
