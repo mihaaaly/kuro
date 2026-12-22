@@ -5,6 +5,8 @@ mod config;
 mod event;
 mod fs;
 mod open;
+#[cfg(test)]
+mod perf_tests;
 mod preview;
 mod signals;
 mod terminal;
@@ -242,6 +244,13 @@ fn real_main() -> Result<(), AppError> {
             }
         }
     }
+    if terminal::is_dumb_terminal() {
+        return Err(AppError {
+            code: 1,
+            message: "interactive UI is not supported on TERM=dumb; run in a real terminal"
+                .to_string(),
+        });
+    }
     let (config, config_error) = match Config::load(cli.config.as_deref()) {
         Ok(config) => (config, None),
         Err(err) => (Config::default(), Some(format!("config: {err}"))),
@@ -252,11 +261,15 @@ fn real_main() -> Result<(), AppError> {
         .iter()
         .map(|target| (target.dir.clone(), target.select.clone()))
         .collect();
-    let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
-        timeout_ms: 250,
-        ..Default::default()
-    })
-    .unwrap_or_else(|_| Picker::halfblocks());
+    let picker = if terminal::should_probe_capabilities() {
+        Picker::from_query_stdio_with_options(QueryStdioOptions {
+            timeout_ms: 250,
+            ..Default::default()
+        })
+        .unwrap_or_else(|_| Picker::halfblocks())
+    } else {
+        Picker::halfblocks()
+    };
     let mut app = AppState::new_with_targets(&start_tabs, config.clone());
     if let Some(error) = config_error {
         app.set_config_error(error);

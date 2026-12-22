@@ -1,7 +1,8 @@
 //! Terminal lifecycle: initialization, restore, panic hook, and suspension
 //! helpers that never issue cursor-position (DSR) queries.
 
-use std::io::{self, Write};
+use std::ffi::OsStr;
+use std::io::{self, IsTerminal, Write};
 
 use crossbeam_channel::Receiver;
 use crossterm::cursor::{MoveTo, Show};
@@ -154,6 +155,53 @@ pub fn resume_tui(
     }
 }
 
+/// Returns true when `TERM` identifies a dumb/non-interactive terminal.
+pub fn is_dumb_terminal() -> bool {
+    is_dumb_term(Some(
+        std::env::var_os("TERM")
+            .as_deref()
+            .unwrap_or(OsStr::new("xterm")),
+    ))
+}
+
+fn is_dumb_term(term: Option<&OsStr>) -> bool {
+    let Some(term) = term.and_then(|value| value.to_str()) else {
+        return false;
+    };
+    term.trim().eq_ignore_ascii_case("dumb")
+}
+
+/// Returns whether the terminal capability probe (Kitty/Sixel/iTerm2 query)
+/// should run. Probing is skipped for non-TTY output, `TERM=dumb`/unset, and
+/// tmux/screen sessions where passthrough may be disabled, falling back to
+/// halfblocks immediately instead of waiting on the bounded probe timeout.
+pub fn should_probe_capabilities() -> bool {
+    let term = std::env::var_os("TERM");
+    let multiplexer = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
+    should_probe_capabilities_for(term.as_deref(), io::stdout().is_terminal(), multiplexer)
+}
+
+fn should_probe_capabilities_for(
+    term: Option<&OsStr>,
+    stdout_is_tty: bool,
+    multiplexer: bool,
+) -> bool {
+    if !stdout_is_tty || multiplexer {
+        return false;
+    }
+    let Some(term) = term.and_then(|value| value.to_str()).map(str::trim) else {
+        return false;
+    };
+    let lower = term.to_ascii_lowercase();
+    if lower.is_empty() || matches!(lower.as_str(), "dumb" | "unknown") {
+        return false;
+    }
+    if lower.starts_with("screen") || lower.starts_with("tmux") {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +221,48 @@ mod tests {
         assert!(sequence.starts_with("\x1b]52;c;"));
         assert!(sequence.ends_with("\x07"));
         assert!(sequence.contains("L3RtcC9hLnR4dA=="));
+    }
+
+    #[test]
+    fn capability_probe_skips_dumb_non_tty_and_multiplexers() {
+        assert!(should_probe_capabilities_for(
+            Some(OsStr::new("xterm-kitty")),
+            true,
+            false
+        ));
+        assert!(!should_probe_capabilities_for(
+            Some(OsStr::new("dumb")),
+            true,
+            false
+        ));
+        assert!(!should_probe_capabilities_for(None, true, false));
+        assert!(!should_probe_capabilities_for(
+            Some(OsStr::new("xterm-256color")),
+            false,
+            false
+        ));
+        assert!(!should_probe_capabilities_for(
+            Some(OsStr::new("tmux-256color")),
+            true,
+            false
+        ));
+        assert!(!should_probe_capabilities_for(
+            Some(OsStr::new("screen-256color")),
+            true,
+            false
+        ));
+        assert!(!should_probe_capabilities_for(
+            Some(OsStr::new("xterm-kitty")),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn dumb_terminal_detection_is_case_insensitive() {
+        assert!(is_dumb_term(Some(OsStr::new("dumb"))));
+        assert!(is_dumb_term(Some(OsStr::new(" DUMB "))));
+        assert!(!is_dumb_term(Some(OsStr::new("xterm-256color"))));
+        assert!(!is_dumb_term(None));
     }
 }

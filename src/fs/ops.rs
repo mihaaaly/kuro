@@ -180,11 +180,47 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
 }
 
+/// Atomically renames `from` to `to`, failing if `to` already exists.
+///
+/// Uses `renameat2(RENAME_NOREPLACE)` on Linux so the existence check and
+/// rename cannot race with another process. Falls back to a checked rename
+/// where the syscall is unavailable.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_from = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let c_to = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                c_from.as_ptr(),
+                libc::AT_FDCWD,
+                c_to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => return Err(already_exists(to)),
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {}
+            _ => return Err(err),
+        }
+    }
+    ensure_dest_absent(to)?;
+    fs::rename(from, to)
+}
+
 /// Renames an entry without overwriting an existing destination.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::symlink_metadata(from)?;
-    ensure_dest_absent(to)?;
-    fs::rename(from, to)
+    rename_noreplace(from, to)
 }
 
 /// Copies a file, symlink, or directory tree without overwriting an existing
@@ -393,10 +429,28 @@ pub fn move_entry_with(
 ) -> io::Result<()> {
     let metadata = fs::symlink_metadata(from)?;
     reject_into_self(from, to, metadata.file_type().is_dir())?;
-    if !overwrite {
-        ensure_dest_absent(to)?;
-    }
     check_cancel(cancel)?;
+    if !overwrite {
+        match rename_noreplace(from, to) {
+            Ok(()) => {
+                on_progress(0, 1);
+                return Ok(());
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                copy_entry_with(from, to, false, cancel, on_progress)?;
+                if check_cancel(cancel).is_err() {
+                    let _ = delete_existing(to);
+                    return Err(cancelled_error());
+                }
+                if let Err(delete_err) = delete_with_cancel(from, cancel, &mut |_, _| {}) {
+                    let _ = delete_existing(to);
+                    return Err(delete_err);
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let dest_exists = exists(to);
     match fs::rename(from, to) {
         Ok(()) => {
@@ -863,5 +917,149 @@ mod tests {
             entries_total: 4,
         };
         assert_eq!(by_entries.percent(), 25);
+    }
+
+    #[test]
+    fn recursive_delete_never_follows_directory_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let tree = tmp.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        symlink(&outside, tree.join("link-to-outside")).unwrap();
+        fs::write(tree.join("own.txt"), b"own").unwrap();
+
+        delete(&tree).unwrap();
+        assert!(!tree.exists());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn copy_preserves_symlink_cycles_without_recursing() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        symlink(&src, src.join("self")).unwrap();
+        symlink("missing-target", src.join("broken")).unwrap();
+        fs::write(src.join("file.txt"), b"x").unwrap();
+
+        let dest = tmp.path().join("dest");
+        copy(&src, &dest).unwrap();
+        assert!(
+            fs::symlink_metadata(dest.join("self"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(dest.join("broken")).unwrap(),
+            PathBuf::from("missing-target")
+        );
+        assert_eq!(fs::read(dest.join("file.txt")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn same_source_and_destination_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("same.txt");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            copy(&file, &file).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            move_entry(&file, &file).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            copy(&dir, &dir.join("inner")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn overwrite_replaces_symlink_without_touching_target() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let dest_link = tmp.path().join("dest.txt");
+        symlink(&target, &dest_link).unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"new").unwrap();
+
+        copy_entry_with(
+            &src,
+            &dest_link,
+            true,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(
+            !fs::symlink_metadata(&dest_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&dest_link).unwrap(), b"new");
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn handles_invalid_utf8_newline_names_and_sparse_files() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileExt;
+
+        let tmp = TempDir::new().unwrap();
+        let odd_name = OsStr::from_bytes(b"bad-\xff-name\nline.txt");
+        let odd = tmp.path().join(odd_name);
+        fs::write(&odd, b"data").unwrap();
+        let copied = tmp.path().join("copy.bin");
+        copy(&odd, &copied).unwrap();
+        assert_eq!(fs::read(&copied).unwrap(), b"data");
+
+        let sparse = tmp.path().join("sparse.bin");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&sparse)
+            .unwrap();
+        file.write_at(&[0x42], 4 * 1024 * 1024).unwrap();
+        file.sync_all().unwrap();
+        let sparse_copy = tmp.path().join("sparse-copy.bin");
+        copy(&sparse, &sparse_copy).unwrap();
+        assert_eq!(
+            fs::metadata(&sparse_copy).unwrap().len(),
+            4 * 1024 * 1024 + 1
+        );
+        let copied_file = fs::File::open(&sparse_copy).unwrap();
+        let mut tail = [0u8; 1];
+        copied_file
+            .read_exact_at(&mut tail, 4 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(tail, [0x42]);
+    }
+
+    #[test]
+    fn overlong_paths_fail_without_panicking_or_leaving_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src.txt");
+        fs::write(&src, b"x").unwrap();
+        let long_name = "a".repeat(5000);
+        let dest = tmp.path().join(long_name);
+        let err = copy(&src, &dest).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".kuro-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

@@ -217,10 +217,23 @@ fn scan_pdf_count(data: &[u8], max_count: &mut u32, page_hits: &mut u32) {
     }
 }
 
+/// Passes paths to CLI tools as absolute paths so names beginning with `-`
+/// cannot be interpreted as command-line options.
+fn tool_path_arg(path: &Path) -> OsString {
+    if path.is_absolute() {
+        path.as_os_str().to_os_string()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+            .into_os_string()
+    }
+}
+
 /// Bounded `pdfinfo` query with pure-Rust sniff fallback.
 pub fn pdf_page_count(path: &Path, tools: &PdfTools) -> u32 {
     if let Some(pdfinfo) = &tools.pdfinfo {
-        let args = vec![path.as_os_str().to_os_string()];
+        let args = vec![tool_path_arg(path)];
         if let Ok(bytes) = run_tool(pdfinfo, &args, 64 * 1024)
             && let Some(pages) = parse_pdfinfo_pages(&bytes)
         {
@@ -245,7 +258,7 @@ pub fn extract_page_text(
         OsString::from("-l"),
         OsString::from(&page_number),
         OsString::from("-layout"),
-        path.as_os_str().to_os_string(),
+        tool_path_arg(path),
         OsString::from("-"),
     ];
     let bytes = run_tool(pdftotext, &args, max_bytes).ok()?;
@@ -346,7 +359,7 @@ impl PdfRenderer {
             OsString::from(&dpi),
             OsString::from("-png"),
             OsString::from("-singlefile"),
-            path.as_os_str().to_os_string(),
+            tool_path_arg(path),
             OsString::from("-"),
         ];
         let bytes = run_tool(pdftoppm, &args, MAX_PDF_PAGE_BYTES)?;
@@ -465,6 +478,16 @@ mod tests {
         let output = b"Title: Test\nPages:           12\nEncrypted: no\n";
         assert_eq!(parse_pdfinfo_pages(output), Some(12));
         assert_eq!(parse_pdfinfo_pages(b"Title: Test\n"), None);
+    }
+
+    #[test]
+    fn tool_paths_are_made_absolute_to_avoid_option_injection() {
+        let arg = tool_path_arg(Path::new("-evil.pdf"));
+        let text = arg.to_string_lossy();
+        assert!(text.starts_with('/'), "{text}");
+        assert!(!text.starts_with('-'));
+        let absolute = tool_path_arg(Path::new("/tmp/a.pdf"));
+        assert_eq!(absolute, OsString::from("/tmp/a.pdf"));
     }
 
     #[test]

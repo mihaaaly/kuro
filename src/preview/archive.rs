@@ -579,9 +579,15 @@ fn extract_directory(
         }
         let suffix = &child.path[prefix.len()..];
         let relative = Path::new(suffix);
-        ensure_safe_parent(target, relative)?;
+        if let Err(err) = ensure_safe_parent(target, relative) {
+            cleanup(target, &written_paths);
+            return Err(err);
+        }
         let output = target.join(relative);
-        ensure_absent(&output)?;
+        if let Err(err) = ensure_absent(&output) {
+            cleanup(target, &written_paths);
+            return Err(err);
+        }
         if let Some(parent) = output.parent()
             && let Err(err) = fs::create_dir_all(parent)
         {
@@ -983,5 +989,63 @@ mod tests {
         fs::write(&path, b"7z data").unwrap();
         let err = list_archive(&path).unwrap_err();
         assert!(err.contains("unsupported archive format"));
+    }
+
+    #[test]
+    fn extraction_cleans_up_on_duplicate_or_conflicting_entries() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("out");
+        fs::create_dir(&dest).unwrap();
+
+        let duplicate = tmp.path().join("duplicate.zip");
+        make_zip(
+            &duplicate,
+            &[("pkg/a.txt", b"first"), ("pkg\\a.txt", b"second")],
+        );
+        let err = extract_entry(&duplicate, "pkg", &dest, || false).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(!dest.join("pkg").exists());
+
+        let conflict = tmp.path().join("conflict.zip");
+        make_zip(
+            &conflict,
+            &[("pkg/a.txt", b"file"), ("pkg/a.txt/child.txt", b"nested")],
+        );
+        let err = extract_entry(&conflict, "pkg", &dest, || false).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!dest.join("pkg").exists());
+    }
+
+    #[test]
+    fn extraction_refuses_to_write_through_existing_symlink_destination() {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("pkg.zip");
+        make_zip(&archive, &[("pkg/a.txt", b"aaa")]);
+        let dest = tmp.path().join("out");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("pkg")).unwrap();
+        let err = extract_entry(&archive, "pkg", &dest, || false).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(!outside.join("a.txt").exists());
+    }
+
+    #[test]
+    fn bounded_reads_stop_at_the_limit() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("bomb.txt.gz");
+        let mut encoder = flate2::write::GzEncoder::new(
+            File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..8 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        encoder.finish().unwrap();
+        let (bytes, truncated) = read_entry_bounded(&path, "bomb.txt", 1024).unwrap();
+        assert_eq!(bytes.len(), 1024);
+        assert!(truncated);
     }
 }

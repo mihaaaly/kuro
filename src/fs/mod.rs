@@ -681,4 +681,71 @@ mod tests {
         assert!(!link.is_dir);
         assert!(!link.is_special);
     }
+
+    #[test]
+    fn handles_broken_symlinks_and_symlink_cycles_without_hanging() {
+        let tmp = TempDir::new().unwrap();
+        symlink("does-not-exist", tmp.path().join("broken")).unwrap();
+        symlink("cycle-b", tmp.path().join("cycle-a")).unwrap();
+        symlink("cycle-a", tmp.path().join("cycle-b")).unwrap();
+
+        let listing = read_dir_detailed_options(tmp.path(), false, true).unwrap();
+        let broken = listing.entries.iter().find(|e| e.name == "broken").unwrap();
+        assert!(broken.is_symlink);
+        assert!(!broken.is_dir);
+        assert!(!broken.is_special);
+        let cycle = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "cycle-a")
+            .unwrap();
+        assert!(cycle.is_symlink);
+        assert!(!cycle.is_dir);
+        assert_eq!(listing.unreadable_entries, 0);
+    }
+
+    #[test]
+    fn preserves_unicode_invalid_utf8_newline_and_escape_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().unwrap();
+        let invalid = tmp.path().join(OsStr::from_bytes(b"bad-\xff-name.txt"));
+        let newline = tmp.path().join("line\nbreak.txt");
+        let escape = tmp.path().join("esc\x1b[31m.txt");
+        let unicode = tmp.path().join("résumé 日本語.txt");
+        for path in [&invalid, &newline, &escape, &unicode] {
+            fs::write(path, b"x").unwrap();
+        }
+        let listing = read_dir_detailed(tmp.path(), false).unwrap();
+        assert_eq!(listing.entries.len(), 4);
+        assert_eq!(listing.unreadable_entries, 0);
+        assert!(listing.entries.iter().any(|e| e.path == invalid));
+        assert!(listing.entries.iter().any(|e| e.path == newline));
+        assert!(listing.entries.iter().any(|e| e.path == escape));
+        assert!(listing.entries.iter().any(|e| e.path == unicode));
+        // Lossy display names stay valid UTF-8 and keep sorting deterministic.
+        let sorted = read_dir(tmp.path(), false).unwrap();
+        assert_eq!(sorted.len(), 4);
+    }
+
+    #[test]
+    fn reports_permission_denied_directory_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let secret = tmp.path().join("secret");
+        fs::create_dir(&secret).unwrap();
+        fs::write(secret.join("hidden.txt"), b"x").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = read_dir_detailed(&secret, false);
+        // Restore permissions before asserting so TempDir cleanup always works.
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(secret.join("hidden.txt").is_file());
+    }
 }

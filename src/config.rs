@@ -1415,11 +1415,38 @@ fn expand_placeholders(
     name: &str,
     selected: &str,
 ) -> String {
-    template
-        .replace("{path}", path)
-        .replace("{dir}", dir)
-        .replace("{name}", name)
-        .replace("{selected}", selected)
+    // Single pass: values inserted for one placeholder are never re-expanded,
+    // even if a file name literally contains `{dir}` or `{selected}`.
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(index) = rest.find('{') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let replacement = if let Some(value) = tail.strip_prefix("{path}") {
+            Some((path, value))
+        } else if let Some(value) = tail.strip_prefix("{dir}") {
+            Some((dir, value))
+        } else if let Some(value) = tail.strip_prefix("{name}") {
+            Some((name, value))
+        } else if let Some(value) = tail.strip_prefix("{selected}") {
+            Some((selected, value))
+        } else {
+            tail.strip_prefix("{selected}")
+                .map(|value| (selected, value))
+        };
+        match replacement {
+            Some((value, remaining)) => {
+                out.push_str(value);
+                rest = remaining;
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1971,6 +1998,30 @@ mod tests {
             CommandSpec::Shell(
                 "cat '/tmp/my file.txt' '/tmp/my file.txt' '/tmp/other.txt'".to_string()
             )
+        );
+    }
+
+    #[test]
+    fn placeholders_are_not_reexpanded_and_shell_quotes_hostile_names() {
+        let hostile = Path::new("/tmp/{dir}';rm -rf #$(id)\nname.txt");
+        let argv = CommandSpec::Argv(vec!["--file={path}".to_string(), "{name}".to_string()])
+            .expand(hostile, &[], Path::new("/tmp"));
+        assert_eq!(
+            argv,
+            CommandSpec::Argv(vec![
+                "--file=/tmp/{dir}';rm -rf #$(id)\nname.txt".to_string(),
+                "{dir}';rm -rf #$(id)\nname.txt".to_string(),
+            ])
+        );
+
+        let shell =
+            CommandSpec::Shell("cat {path}".to_string()).expand(hostile, &[], Path::new("/tmp"));
+        let CommandSpec::Shell(line) = shell else {
+            panic!("expected shell command");
+        };
+        assert_eq!(
+            line,
+            "cat '/tmp/{dir}'\\'';rm -rf #$(id)\nname.txt'".to_string()
         );
     }
 

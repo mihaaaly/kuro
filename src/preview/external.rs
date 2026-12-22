@@ -203,21 +203,47 @@ impl Previewer for ExternalPreviewer {
 }
 
 fn build_command(spec: &CommandSpec) -> Result<Command, String> {
-    match spec {
+    let mut command = match spec {
         CommandSpec::Argv(argv) => {
             let Some((program, args)) = argv.split_first() else {
                 return Err("empty previewer command".to_string());
             };
             let mut command = Command::new(program);
             command.args(args);
-            Ok(command)
+            command
         }
         CommandSpec::Shell(line) => {
             let mut command = Command::new("sh");
             command.arg("-c").arg(line);
-            Ok(command)
+            command
+        }
+    };
+    // Put the command in its own process group so timeouts/cancellation kill
+    // grandchildren (`sh -c` children, pipelines) instead of leaking them.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    Ok(command)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: plain kill(2) syscall with a negative pid targeting the
+        // child's dedicated process group created above.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Runs a command with bounded output, timeout, and cooperative cancellation.
@@ -284,13 +310,11 @@ pub fn run_command_limited(
     loop {
         if cancelled() {
             was_cancelled = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
             break;
         }
         if overflow.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
             break;
         }
         match child.try_wait() {
@@ -301,19 +325,21 @@ pub fn run_command_limited(
             Ok(None) => {}
             Err(err) => {
                 wait_error = Some(err.to_string());
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(&mut child);
                 break;
             }
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
+    // Reap any grandchildren still holding the stdout pipe so the reader
+    // thread cannot block on a leaked descriptor after the main child exits.
+    #[cfg(unix)]
+    kill_process_group(child.id());
     let _ = reader.join();
 
     let mut data = bytes
@@ -479,6 +505,29 @@ mod tests {
         ) {
             PreviewContent::Error(message) => assert!(message.contains("cancelled"), "{message}"),
             other => panic!("expected cancellation error, got {other:?}"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn exiting_command_does_not_wait_for_background_children_holding_stdout() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("bg.txt");
+        fs::write(&path, b"data").unwrap();
+        let entry = entry(&path);
+        let previewer = make_previewer(
+            vec!["sh", "-c", "sleep 30 & echo done"],
+            ExternalOutput::Text,
+            2000,
+            1024,
+        );
+        let start = Instant::now();
+        match previewer.preview(&entry) {
+            PreviewContent::Text { lines, .. } => {
+                let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+                assert_eq!(text, vec!["done"]);
+            }
+            other => panic!("expected text preview, got {other:?}"),
         }
         assert!(start.elapsed() < Duration::from_secs(2));
     }

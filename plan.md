@@ -8,7 +8,7 @@ inside the TUI's terminal.
 
 ## Current Status Snapshot
 
-**Completed (Milestones 1–11):**
+**Completed (Milestones 1–12):**
 - 3-column TUI (parent | current | preview) with Vim-style navigation, hidden toggle.
 - Async preview worker (`std::thread` + channels, generation-ID cancellation, LRU cache).
 - Directory, text/syntax, image previews (Kitty/Sixel/iTerm2 + halfblocks fallback).
@@ -70,6 +70,20 @@ inside the TUI's terminal.
   codes; optional PATH-detected terminal media/image/PDF external handlers with GUI
   rejection; bash/zsh/fish wrappers and completion scripts in `contrib/`; documented
   cd workflow.
+- Performance, memory, security & reliability hardening (M12): release benchmarks
+  with enforced thresholds for 100k-entry directory navigation, rapid preview
+  cancellation, image decode/resize, and syntax highlighting plus repeatable
+  `scripts/perf-check.sh` idle-CPU/RSS checks (recorded in `docs/BENCHMARKS.md`);
+  atomic no-replace rename for moves/trash, trash collision/TOCTOU hardening,
+  archive extraction cleanup on partial/duplicate entries, PDF tool path
+  option-injection prevention, single-pass handler placeholder expansion and
+  shell-quoting tests, external previewer process-group termination so
+  grandchildren cannot leak or hold stdout open; filesystem edge-case tests
+  (broken/cyclic symlinks, invalid UTF-8/newline/ESC/unicode/overlong names,
+  sparse files, same-source moves, read-only directories, delete never follows
+  directory symlinks); terminal edge-case handling (`TERM=dumb` clear error,
+  capability probe skipped for dumb/non-TTY/tmux/screen, 0×0 and tiny terminal
+  rendering tests).
 
 **Standing rules (every milestone):**
 - No `tokio` or async runtime; `std::thread` + `crossbeam-channel`/`mpsc` only.

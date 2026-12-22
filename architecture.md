@@ -30,7 +30,12 @@ happens inside the terminal:
   touch/duplicate, progress/cancel, conflict resolution, undo/redo, clipboard path via
   OSC 52.
 - Filesystem watcher for external changes; safe handling of special files, symlink
-  cycles, permission errors, and hostile archives/images.
+  cycles, permission errors, and hostile archives/images. Atomic `RENAME_NOREPLACE`
+  moves/trash, process-group cleanup for external previewers, and single-pass
+  command placeholder expansion with shell quoting.
+- Performance/resource verification: `scripts/perf-check.sh` runs release
+  benchmarks and idle-CPU/RSS checks against the real binary; thresholds and
+  recorded numbers live in `docs/BENCHMARKS.md`.
 - Configuration: TOML config, themes with truecolor/256/16 fallbacks, remappable
   keybindings, generated help, handler registry (internal viewers or configured
   terminal commands).
@@ -92,7 +97,8 @@ happens inside the terminal:
 - LRU caps enforced per cache type; image decode pixel limit against bombs.
 - Archive entry extraction caps (bytes/entries/ratio); PDF page cache cap.
 - Bounded channels and coalesced requests to keep memory stable under key repeat.
-- Idle CPU ~0% via event-driven `select!`/`poll`; no busy loops.
+- Idle CPU ~0% via event-driven `select!`/`poll`; no busy loops. Verified by
+  `scripts/perf-check.sh` (0.00% idle CPU, < 10 MiB RSS in the checked scenario).
 
 ## Terminal Lifecycle
 
@@ -100,7 +106,10 @@ happens inside the terminal:
   pause/resume, and non-DSR screen clear.
 - Panic hook and SIGINT/SIGTERM handlers restore terminal state.
 - Capability probe (`Picker`) uses a short bounded timeout (250 ms) before halfblocks
-  fallback; never blocks startup for unsupported/tmux-passthrough environments.
+  fallback; the probe is skipped entirely for non-TTY stdout, `TERM=dumb`/unknown,
+  and tmux/screen sessions so unsupported/passthrough-off environments fall back
+  immediately. `TERM=dumb` exits with a clear error instead of emitting control
+  sequences.
 - Viewer graphics are cleared when leaving a view or resizing to avoid artifacts.
 
 ## Planned File Structure (evolved from current code)

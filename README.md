@@ -104,6 +104,29 @@ Multiple positional paths open as tabs; a file argument starts in its parent dir
 with that file selected. Exit codes: `0` success/help/version, `2` usage errors, `1`
 runtime/terminal errors.
 
+## Performance, memory and hardening
+
+kuro keeps the UI responsive with generation-cancelled background workers and bounded
+channels/caches: text previews read at most 64 KB (configurable), binary sniffing scans
+8 KB, directory/text LRUs hold ≤ 32 entries, decoded images ≤ 8, and archive/image/PDF
+extraction and decode paths enforce explicit byte, entry, pixel and time limits.
+Overwrite-free moves and trash use atomic no-replace renames where supported, archive
+extraction cleans up partial output and rejects traversal/symlink escapes, and external
+previewer processes are killed as a process group on timeout or cancellation.
+
+Terminal probing is skipped for non-TTY stdout, `TERM=dumb`/unknown, and tmux/screen
+sessions (immediate halfblocks fallback, no startup wait); `TERM=dumb` exits with a
+clear error instead of emitting control sequences. Panic and signal handlers restore
+the terminal, and tiny terminals down to 0×0 render without panics.
+
+Run the repeatable benchmark, idle-CPU and RSS check with:
+
+```bash
+scripts/perf-check.sh
+```
+
+Thresholds and recorded results are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
 ## Navigation and file keys
 
 - `j`/`k` or arrows: move selection; `h`/`l` or arrows: parent / enter

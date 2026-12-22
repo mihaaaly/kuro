@@ -75,27 +75,38 @@ pub fn move_to_trash_in(path: &Path, trash_root: &Path) -> io::Result<TrashMove>
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?
         .to_os_string();
 
-    let (_unique_name, trashed, info) = reserve_unique(&files_dir, &info_dir, &name)?;
     let content = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
         percent_encode_path(&original),
         utc_timestamp(SystemTime::now())
     );
-    if let Err(err) = write_info_file(&info, &content) {
-        let _ = fs::remove_file(&info);
-        return Err(err);
+    let mut last_collision = None;
+    for _ in 0..1000 {
+        let (_unique_name, trashed, info) = reserve_unique(&files_dir, &info_dir, &name)?;
+        match write_info_file(&info, &content) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+        match move_across_devices_noreplace(&original, &trashed) {
+            Ok(()) => {
+                return Ok(TrashMove {
+                    original,
+                    trashed,
+                    info,
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&info);
+                last_collision = Some(err);
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&info);
+                return Err(err);
+            }
+        }
     }
-
-    if let Err(err) = move_across_devices(&original, &trashed) {
-        let _ = fs::remove_file(&info);
-        return Err(err);
-    }
-
-    Ok(TrashMove {
-        original,
-        trashed,
-        info,
-    })
+    Err(last_collision.unwrap_or_else(|| io::Error::other("could not find a free name in trash")))
 }
 
 /// Restores a trashed entry to its original path, failing if the original
@@ -116,7 +127,7 @@ pub fn restore_from_trash(record: &TrashMove) -> io::Result<()> {
     if let Some(parent) = record.original.parent() {
         fs::create_dir_all(parent)?;
     }
-    move_across_devices(&record.trashed, &record.original)?;
+    move_across_devices_noreplace(&record.trashed, &record.original)?;
     let _ = fs::remove_file(&record.info);
     Ok(())
 }
@@ -151,8 +162,8 @@ fn reserve_unique(
     Err(io::Error::other("could not find a free name in trash"))
 }
 
-fn move_across_devices(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+fn move_across_devices_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    match crate::fs::ops::rename_noreplace(from, to) {
         Ok(()) => Ok(()),
         Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
             crate::fs::ops::copy(from, to)?;
@@ -251,6 +262,47 @@ mod tests {
         assert_ne!(one.trashed, two.trashed);
         assert_eq!(fs::read(&two.trashed).unwrap(), b"2");
         assert_eq!(fs::read(&one.trashed).unwrap(), b"1");
+    }
+
+    #[test]
+    fn trashing_never_clobbers_preexisting_trash_entries() {
+        let tmp = TempDir::new().unwrap();
+        let trash_root = tmp.path().join("Trash");
+        fs::create_dir_all(trash_root.join("files")).unwrap();
+        fs::create_dir_all(trash_root.join("info")).unwrap();
+        // A stale files/ entry and a stale info/*.trashinfo entry must both be
+        // treated as collisions rather than overwritten.
+        fs::write(trash_root.join("files/dup.txt"), b"keep-files").unwrap();
+        fs::write(trash_root.join("info/dup.txt.trashinfo"), b"keep-info").unwrap();
+        let original = tmp.path().join("dup.txt");
+        fs::write(&original, b"payload").unwrap();
+        let record = move_to_trash_in(&original, &trash_root).unwrap();
+        assert_ne!(record.trashed, trash_root.join("files/dup.txt"));
+        assert_ne!(record.info, trash_root.join("info/dup.txt.trashinfo"));
+        assert_eq!(
+            fs::read(trash_root.join("files/dup.txt")).unwrap(),
+            b"keep-files"
+        );
+        assert_eq!(
+            fs::read(trash_root.join("info/dup.txt.trashinfo")).unwrap(),
+            b"keep-info"
+        );
+        assert_eq!(fs::read(&record.trashed).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn restore_never_overwrites_a_target_created_after_check() {
+        let tmp = TempDir::new().unwrap();
+        let trash_root = tmp.path().join("Trash");
+        let original = tmp.path().join("item.txt");
+        fs::write(&original, b"original").unwrap();
+        let record = move_to_trash_in(&original, &trash_root).unwrap();
+        // Simulate a concurrent writer creating the destination before restore.
+        fs::write(&original, b"concurrent").unwrap();
+        let err = restore_from_trash(&record).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&original).unwrap(), b"concurrent");
+        assert!(record.trashed.exists());
     }
 
     #[test]

@@ -457,4 +457,58 @@ mod tests {
         assert!(current_only.preview.is_none());
         assert_eq!(current_only.current.width, 120);
     }
+
+    #[test]
+    fn renders_all_views_without_panicking_on_tiny_terminals() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("ok.txt"), b"hello").unwrap();
+        std::fs::write(tmp.path().join("bad-\x1b[31m\nname.txt"), b"x").unwrap();
+        let mut app = crate::app::AppState::new_with_targets(
+            &[(tmp.path().to_path_buf(), None)],
+            crate::config::Config::default(),
+        );
+        app.entries = crate::fs::read_dir(tmp.path(), false).unwrap_or_default();
+
+        for (width, height) in [(0, 0), (1, 1), (2, 2), (5, 3), (20, 4), (40, 10), (100, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.views.push(crate::viewer::View::Help);
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.views.pop();
+            app.modal = Some(crate::ui::modal::ModalState::ConfirmRun {
+                path: tmp.path().join("ok.txt"),
+                name: "ok.txt".to_string(),
+            });
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.modal = None;
+
+            let rendered = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(!rendered.contains('\x1b'));
+            assert!(!rendered.contains('\n'));
+        }
+        app.shutdown_workers();
+    }
+
+    #[test]
+    fn zero_sized_layouts_use_saturating_math() {
+        for area in [
+            Rect::new(0, 0, 0, 0),
+            Rect::new(0, 0, 1, 1),
+            Rect::new(0, 0, 2, 2),
+        ] {
+            let layout = browse_layout(area, 3);
+            assert!(layout.status.y >= area.y);
+            assert!(layout.status.height <= area.height);
+            assert_eq!(layout.tab_bar.is_some(), area.height > 0 && area.width > 0);
+        }
+    }
 }
