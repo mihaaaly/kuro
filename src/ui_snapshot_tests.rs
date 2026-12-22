@@ -34,7 +34,8 @@ fn snapshot_app() -> (Fixture, AppState) {
     virtualize_root(&mut app, &real_root, "/project");
 
     // Stable synthetic parent listing for the parent column.
-    app.parent_entries = vec![
+    let tab = app.tab_mut();
+    tab.parent_entries = vec![
         FileEntry {
             name: "project".to_string(),
             path: PathBuf::from("/project"),
@@ -56,22 +57,22 @@ fn snapshot_app() -> (Fixture, AppState) {
             is_special: false,
         },
     ];
-    app.status_error = None;
-    app.status_message = None;
-    app.config_error = None;
-    app.preview = PreviewContent::Text {
+    tab.status_error = None;
+    tab.preview = PreviewContent::Text {
         lines: vec![Line::raw("alpha"), Line::raw("beta"), Line::raw("gamma")],
         truncated: false,
     };
-    app.preview_target = Some(PathBuf::from("/project/notes.txt"));
-    app.preview_scroll = 0;
-    if let Some(index) = app
+    tab.preview_target = Some(PathBuf::from("/project/notes.txt"));
+    tab.preview_scroll = 0;
+    if let Some(index) = tab
         .entries
         .iter()
         .position(|entry| entry.name == "notes.txt")
     {
-        app.selected = index;
+        tab.selected = index;
     }
+    app.status_message = None;
+    app.config_error = None;
     (fixture, app)
 }
 
@@ -110,7 +111,6 @@ fn snapshot_multi_tab_bar() {
 fn snapshot_status_bar_indicators() {
     let (_fixture, mut app) = snapshot_app();
     app.status_message = Some("Copied path".to_string());
-    app.status_error = Some("permission denied".to_string());
     app.active_operation = Some(ActiveOperation {
         id: 1,
         label: "Copy".to_string(),
@@ -122,21 +122,25 @@ fn snapshot_status_bar_indicators() {
         },
         cancel_requested: false,
     });
-    app.marks.insert(PathBuf::from("/project/alpha"));
-    app.marks.insert(PathBuf::from("/project/beta"));
     app.clipboard = Some(Clipboard::Copy(vec![PathBuf::from("/project/notes.txt")]));
-    app.show_hidden = true;
     app.mouse_enabled = true;
-    app.filter = Some("note".to_string());
-    app.entries = app
-        .entries
-        .iter()
-        .filter(|entry| entry.name.contains("note"))
-        .cloned()
-        .collect();
-    app.all_entries = app.entries.clone();
-    app.selected = 0;
-    app.preview = PreviewContent::Loading;
+    {
+        let tab = app.tab_mut();
+        tab.status_error = Some("permission denied".to_string());
+        tab.marks.insert(PathBuf::from("/project/alpha"));
+        tab.marks.insert(PathBuf::from("/project/beta"));
+        tab.show_hidden = true;
+        tab.filter = Some("note".to_string());
+        tab.entries = tab
+            .entries
+            .iter()
+            .filter(|entry| entry.name.contains("note"))
+            .cloned()
+            .collect();
+        tab.all_entries = tab.entries.clone();
+        tab.selected = 0;
+        tab.preview = PreviewContent::Loading;
+    }
 
     let row = render_status_row(&mut app, 220, 12);
     assert_snapshot("status_bar_indicators", &row);
@@ -146,7 +150,7 @@ fn snapshot_status_bar_indicators() {
 #[test]
 fn snapshot_status_bar_error_only() {
     let (_fixture, mut app) = snapshot_app();
-    app.status_error = Some("permission denied: /project/secret".to_string());
+    app.tab_mut().status_error = Some("permission denied: /project/secret".to_string());
     let row = render_status_row(&mut app, 100, 12);
     assert_snapshot("status_bar_error", &row);
     app.shutdown_workers();
@@ -262,7 +266,7 @@ fn snapshot_modal_metadata() {
 #[test]
 fn snapshot_help_view() {
     let (_fixture, mut app) = snapshot_app();
-    app.views.push(View::Help);
+    app.views.push(View::Help(0));
     let screen = render_screen(&mut app, 100, 30);
     assert_snapshot("view_help", &screen);
     app.shutdown_workers();

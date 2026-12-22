@@ -204,7 +204,7 @@ impl PreviewRegistry {
         registry.register(Box::new(text::TextPreviewer::with_max_bytes(
             text_max_bytes,
         )));
-        registry.register(Box::new(pdf::PdfPreviewer));
+        registry.register(Box::new(pdf::PdfPreviewer::new()));
         registry.register(Box::new(archive::ArchivePreviewer));
         registry.register(Box::new(media::MediaPreviewer));
         registry.register(Box::new(image_previewer.clone()));

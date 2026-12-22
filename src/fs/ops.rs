@@ -64,14 +64,33 @@ fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+fn resolve_for_containment(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_base = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent_base) {
+            return canon_parent.join(name);
+        }
+    }
+    super::normalize_path(path)
+}
+
 fn reject_into_self(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
-    if from == to {
+    let from_resolved = resolve_for_containment(from);
+    let to_resolved = resolve_for_containment(to);
+    if from == to || from_resolved == to_resolved {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("source and destination are the same: {}", from.display()),
         ));
     }
-    if is_dir && to.starts_with(from) {
+    if is_dir && (to.starts_with(from) || to_resolved.starts_with(&from_resolved)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("cannot copy or move {} into itself", from.display()),
@@ -244,11 +263,7 @@ pub fn copy_entry_with(
         ensure_dest_absent(to)?;
     }
     check_cancel(cancel)?;
-    let result = copy_inner(from, to, overwrite, cancel, on_progress, &metadata);
-    if result.is_err() {
-        let _ = delete_existing(to);
-    }
-    result
+    copy_inner(from, to, overwrite, cancel, on_progress, &metadata)
 }
 
 fn copy_inner(
@@ -292,35 +307,33 @@ fn copy_inner(
         }
         fs::create_dir(to)?;
         on_progress(0, 1);
-        for entry in fs::read_dir(from)? {
-            check_cancel(cancel)?;
-            let entry = entry?;
-            let child_from = entry.path();
-            let child_to = to.join(entry.file_name());
-            let child_meta = fs::symlink_metadata(&child_from)?;
-            copy_inner(
-                &child_from,
-                &child_to,
-                false,
-                cancel,
-                on_progress,
-                &child_meta,
-            )?;
+        let dir_result = (|| -> io::Result<()> {
+            for entry in fs::read_dir(from)? {
+                check_cancel(cancel)?;
+                let entry = entry?;
+                let child_from = entry.path();
+                let child_to = to.join(entry.file_name());
+                let child_meta = fs::symlink_metadata(&child_from)?;
+                copy_inner(
+                    &child_from,
+                    &child_to,
+                    false,
+                    cancel,
+                    on_progress,
+                    &child_meta,
+                )?;
+            }
+            let _ = fs::set_permissions(to, metadata.permissions());
+            preserve_times(to, metadata);
+            Ok(())
+        })();
+        if dir_result.is_err() {
+            let _ = delete_existing(to);
         }
-        let _ = fs::set_permissions(to, metadata.permissions());
-        preserve_times(to, metadata);
-        Ok(())
+        dir_result
     } else if file_type.is_file() {
-        if exists(to) {
-            if !overwrite {
-                return Err(already_exists(to));
-            }
-            if fs::symlink_metadata(to)
-                .map(|meta| meta.file_type().is_dir())
-                .unwrap_or(false)
-            {
-                remove_existing_dest(to)?;
-            }
+        if exists(to) && !overwrite {
+            return Err(already_exists(to));
         }
         copy_file_atomic(from, to, metadata, cancel, on_progress)
     } else {
@@ -469,7 +482,14 @@ pub fn move_entry_with(
             }
             Ok(())
         }
-        Err(_) if overwrite && dest_exists => {
+        Err(err)
+            if overwrite
+                && dest_exists
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EISDIR | libc::ENOTDIR | libc::ENOTEMPTY | libc::EEXIST)
+                ) =>
+        {
             remove_existing_dest(to)?;
             fs::rename(from, to)?;
             on_progress(0, 1);
@@ -1070,5 +1090,36 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".kuro-tmp-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn cancelled_overwrite_copy_preserves_existing_destination() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dst = tmp.path().join("dst.bin");
+        fs::write(&src, vec![b'n'; 256 * 1024]).unwrap();
+        fs::write(&dst, b"precious original").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let err = copy_entry_with(&src, &dst, true, &cancel, &mut |bytes, _| {
+            if bytes > 0 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&dst).unwrap(), b"precious original");
+    }
+
+    #[test]
+    fn reject_into_self_catches_symlink_escape() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        let link = tmp.path().join("alias");
+        symlink(&dir, &link).unwrap();
+
+        let err = copy(&dir, &link.join("nested")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

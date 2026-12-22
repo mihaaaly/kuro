@@ -21,6 +21,7 @@ pub struct SignalHandle {
     notifications: Receiver<()>,
     pending: Arc<Mutex<PendingSignals>>,
     _notification_keepalive: Sender<()>,
+    ignore_sigint: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     close: Option<Handle>,
     join: Option<JoinHandle<()>>,
@@ -35,8 +36,10 @@ impl SignalHandle {
         let pending = Arc::new(Mutex::new(PendingSignals::default()));
         let (notify_tx, notifications) = bounded::<()>(1);
         let notification_keepalive = notify_tx.clone();
+        let ignore_sigint = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_pending = Arc::clone(&pending);
+        let thread_ignore_sigint = Arc::clone(&ignore_sigint);
         let thread_stop = Arc::clone(&stop);
 
         let join = thread::Builder::new()
@@ -45,6 +48,9 @@ impl SignalHandle {
                 for signal in &mut signals {
                     if thread_stop.load(Ordering::SeqCst) {
                         break;
+                    }
+                    if signal == SIGINT && thread_ignore_sigint.load(Ordering::SeqCst) {
+                        continue;
                     }
                     let mut pending = thread_pending
                         .lock()
@@ -63,10 +69,17 @@ impl SignalHandle {
             notifications,
             pending,
             _notification_keepalive: notification_keepalive,
+            ignore_sigint,
             stop,
             close: Some(close),
             join: Some(join),
         })
+    }
+
+    /// Suppresses `SIGINT` termination while an interactive child process owns
+    /// the foreground terminal (for example `$EDITOR` or a shell handler).
+    pub fn set_ignore_sigint(&self, ignore: bool) {
+        self.ignore_sigint.store(ignore, Ordering::SeqCst);
     }
 
     /// Channel that becomes ready when signal state changes.
@@ -120,8 +133,28 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn records_termination_signals() {
+    fn records_termination_signals_and_ignores_sigint_while_suspended() {
         let signals = SignalHandle::spawn().expect("signal handlers should install");
+
+        signals.set_ignore_sigint(true);
+        signal_hook::low_level::raise(SIGINT).expect("raise should succeed");
+        assert!(
+            signals
+                .notifications()
+                .recv_timeout(Duration::from_millis(80))
+                .is_err()
+        );
+        assert!(!signals.take_pending().terminate);
+
+        signals.set_ignore_sigint(false);
+        signal_hook::low_level::raise(SIGINT).expect("raise should succeed");
+        signals
+            .notifications()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("SIGINT should resume after unsuspending");
+        assert!(signals.take_pending().terminate);
+        assert!(!signals.take_pending().terminate);
+
         signal_hook::low_level::raise(SIGTERM).expect("raise should succeed");
         signals
             .notifications()

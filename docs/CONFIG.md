@@ -104,7 +104,7 @@ command = ["mpv", "--vo=tct", "{path}"]
 | `preview.cache_entries` | integer | `32` | Text/directory LRU capacity, `1`–`256`. |
 | `preview.image_cache_entries` | integer | `8` | Decoded image/GIF cache capacity, `1`–`64`. |
 | `preview.pdf_cache_pages` | integer | `4` | Rendered PDF page cache capacity, `1`–`32`. |
-| `delete.use_trash` | bool | `true` | `false` makes the default delete action ask for permanent deletion. `Shift+D` is always permanent. |
+| `delete.use_trash` | bool | `true` | `false` makes the default delete action ask for permanent deletion. `Alt+d` is always permanent. |
 
 ## Themes
 

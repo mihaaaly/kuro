@@ -21,11 +21,13 @@ pub enum AppEvent {
 }
 
 impl AppEvent {
-    /// Converts a raw terminal event, filtering out releases/repeats and
-    /// unrelated terminal events.
+    /// Converts a raw terminal event, filtering out key releases and unrelated
+    /// terminal events while keeping key repeats for smooth scrolling.
     pub fn from_terminal_event(event: Event) -> Option<Self> {
         match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => Some(Self::Input(key)),
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                Some(Self::Input(key))
+            }
             Event::Mouse(mouse) => Some(Self::Mouse(mouse)),
             Event::Resize(width, height) => Some(Self::Resize(width, height)),
             _ => None,
@@ -215,6 +217,13 @@ mod tests {
         let mut release = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         assert_eq!(AppEvent::from_terminal_event(Event::Key(release)), None);
+
+        let mut repeat = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        assert!(matches!(
+            AppEvent::from_terminal_event(Event::Key(repeat)),
+            Some(AppEvent::Input(_))
+        ));
     }
 
     #[test]

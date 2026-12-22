@@ -516,7 +516,14 @@ fn worker_loop(
                     page,
                     params,
                 } => {
-                    let page_count = pdf_renderer.page_count(&path);
+                    let cancelled = || {
+                        stop.load(Ordering::SeqCst)
+                            || generation != current_generation.load(Ordering::SeqCst)
+                    };
+                    let page_count = pdf_renderer.page_count_cancellable(&path, &cancelled);
+                    if cancelled() {
+                        continue;
+                    }
                     let result = render_pdf_page(
                         &pdf_renderer,
                         &image_previewer,
@@ -524,6 +531,7 @@ fn worker_loop(
                         page,
                         page_count,
                         &params,
+                        &cancelled,
                     );
                     if generation != current_generation.load(Ordering::SeqCst) {
                         continue;
@@ -551,15 +559,23 @@ fn render_pdf_page(
     page: u16,
     page_count: u32,
     params: &ViewerRenderParams,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<PdfPageContent, String> {
     let tools = pdf_renderer.tools();
     if tools.has_renderer() {
-        match pdf_renderer.render_page(image_previewer, path, page, params) {
+        match pdf_renderer.render_page_cancellable(image_previewer, path, page, params, cancelled) {
             Ok(image) => return Ok(PdfPageContent::Image(Box::new(image))),
             Err(render_error) => {
-                if let Some((lines, truncated)) =
-                    pdf::extract_page_text(path, page, tools, MAX_PREVIEW_BYTES)
-                {
+                if cancelled() {
+                    return Err(render_error);
+                }
+                if let Some((lines, truncated)) = pdf::extract_page_text_cancellable(
+                    path,
+                    page,
+                    tools,
+                    MAX_PREVIEW_BYTES,
+                    cancelled,
+                ) {
                     return Ok(PdfPageContent::Text {
                         lines: lines.into_iter().map(ratatui::text::Line::raw).collect(),
                         truncated,
@@ -576,7 +592,9 @@ fn render_pdf_page(
             }
         }
     }
-    if let Some((lines, truncated)) = pdf::extract_page_text(path, page, tools, MAX_PREVIEW_BYTES) {
+    if let Some((lines, truncated)) =
+        pdf::extract_page_text_cancellable(path, page, tools, MAX_PREVIEW_BYTES, cancelled)
+    {
         return Ok(PdfPageContent::Text {
             lines: lines.into_iter().map(ratatui::text::Line::raw).collect(),
             truncated,

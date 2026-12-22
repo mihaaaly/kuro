@@ -166,11 +166,6 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "editorconfig",
 ];
 
-const ARCHIVE_EXTENSIONS: &[&str] = &[
-    "zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "zstd", "7z", "rar", "lz4",
-    "lzma",
-];
-
 fn extension_lower(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -179,10 +174,6 @@ fn extension_lower(path: &Path) -> Option<String> {
 
 fn is_text_extension(ext: &str) -> bool {
     TEXT_EXTENSIONS.contains(&ext)
-}
-
-fn is_archive_extension(ext: &str) -> bool {
-    ARCHIVE_EXTENSIONS.contains(&ext)
 }
 
 /// Returns true when the entry's permission bits mark it executable.
@@ -204,13 +195,13 @@ pub fn quick_classify(entry: &FileEntry) -> FileKind {
     if crate::preview::image::is_supported_image_path(&entry.path) {
         return FileKind::Image;
     }
-    if let Some(ext) = extension_lower(&entry.path) {
-        if ext == "pdf" {
-            return FileKind::Pdf;
-        }
-        if is_archive_extension(&ext) {
-            return FileKind::Archive;
-        }
+    if let Some(ext) = extension_lower(&entry.path)
+        && ext == "pdf"
+    {
+        return FileKind::Pdf;
+    }
+    if crate::preview::archive::is_archive_path(&entry.path) {
+        return FileKind::Archive;
     }
     if crate::preview::media::is_audio_path(&entry.path) {
         return FileKind::Audio;

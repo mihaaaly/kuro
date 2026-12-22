@@ -291,12 +291,12 @@ fn real_main() -> Result<(), AppError> {
     let mut output_error = None;
     if result.is_ok() {
         if let Some(path) = &cli.cwd_file
-            && let Err(err) = std::fs::write(path, app.cwd.to_string_lossy().as_bytes())
+            && let Err(err) = std::fs::write(path, app.tab().cwd.to_string_lossy().as_bytes())
         {
             output_error = Some(err);
         }
         if cli.print_cwd {
-            println!("{}", app.cwd.display());
+            println!("{}", app.tab().cwd.display());
         }
         if cli.print_selection
             && let Some(entry) = app.selected_entry()
@@ -378,7 +378,7 @@ fn run(
     if app.mouse_enabled
         && let Err(err) = terminal::set_mouse_capture(true)
     {
-        app.status_error = Some(format!("mouse capture: {err}"));
+        app.tab_mut().status_error = Some(format!("mouse capture: {err}"));
     }
     let watcher = FsWatcher::spawn();
     let fs_rx = watcher.updates().clone();
@@ -448,32 +448,32 @@ fn main_loop(
             Flow::Quit => return Ok(()),
             Flow::OpenEditor(path) => {
                 let editor = app.editor_command();
-                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, || {
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
                     open_in_editor(&path, editor.as_deref())
                 }) {
-                    app.status_error = Some(format!("{}: {err}", path.display()));
+                    app.tab_mut().status_error = Some(format!("{}: {err}", path.display()));
                 }
             }
             Flow::RunExecutable(path) => {
-                let cwd = app.cwd.clone();
+                let cwd = app.tab().cwd.clone();
                 let display_path = path.clone();
-                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, || {
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
                     run_executable(&path, &cwd)
                 }) {
-                    app.status_error = Some(format!("{}: {err}", display_path.display()));
+                    app.tab_mut().status_error = Some(format!("{}: {err}", display_path.display()));
                 }
             }
             Flow::SetMouseCapture(enabled) => {
                 if let Err(err) = terminal::set_mouse_capture(enabled) {
-                    app.status_error = Some(format!("mouse capture: {err}"));
+                    app.tab_mut().status_error = Some(format!("mouse capture: {err}"));
                 }
             }
             Flow::RunCommand(spec) => {
-                let cwd = app.cwd.clone();
-                if let Err(err) =
-                    suspend_and_run(terminal, app, input, input_rx, || run_command(&spec, &cwd))
-                {
-                    app.status_error = Some(format!("handler: {err}"));
+                let cwd = app.tab().cwd.clone();
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
+                    run_command(&spec, &cwd)
+                }) {
+                    app.tab_mut().status_error = Some(format!("handler: {err}"));
                 }
             }
             Flow::CopyToClipboard(text) => match terminal::copy_to_clipboard(&text) {
@@ -482,16 +482,24 @@ fn main_loop(
                         "Copied {} path(s) to terminal clipboard (OSC 52)",
                         text.lines().count().max(1)
                     ));
-                    app.status_error = None;
+                    app.tab_mut().status_error = None;
                 }
                 Err(err) => {
-                    app.status_error = Some(format!(
+                    app.tab_mut().status_error = Some(format!(
                         "OSC 52 clipboard unavailable ({err}); path: {text}"
                     ));
                     app.status_message = None;
                 }
             },
         }
+    }
+}
+
+struct SigintSuppressGuard<'a>(&'a SignalHandle);
+
+impl Drop for SigintSuppressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_ignore_sigint(false);
     }
 }
 
@@ -502,10 +510,14 @@ fn suspend_and_run(
     app: &mut AppState,
     input: &event::InputHandle,
     input_rx: &Receiver<AppEvent>,
+    signals: &SignalHandle,
     action: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     terminal::suspend_tui(input)?;
+    signals.set_ignore_sigint(true);
+    let _sigint_guard = SigintSuppressGuard(signals);
     let action_result = action();
+    drop(_sigint_guard);
     terminal::resume_tui(terminal, input, input_rx)?;
     if app.mouse_enabled {
         let _ = terminal::set_mouse_capture(true);

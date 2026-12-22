@@ -215,13 +215,14 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
         render_tab_bar(frame, tab_bar, app);
     }
 
+    let tab = app.tab();
     let empty_marks = HashSet::new();
     if let Some(parent_area) = layout.parent {
         list::render(
             frame,
             parent_area,
             "Parent",
-            &app.parent_entries,
+            &tab.parent_entries,
             list::ListDecor {
                 selected: app.parent_selected(),
                 marks: &empty_marks,
@@ -231,13 +232,13 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
             theme,
         );
     }
-    let current_selected = if app.entries.is_empty() {
+    let current_selected = if tab.entries.is_empty() {
         None
     } else {
-        Some(app.selected)
+        Some(tab.selected)
     };
-    let current_title = format!("Current: {}", breadcrumb(&app.cwd));
-    let empty_text = if app.filter.is_some() {
+    let current_title = format!("Current: {}", breadcrumb(&tab.cwd));
+    let empty_text = if tab.filter.is_some() {
         "(no matches)"
     } else {
         "(empty)"
@@ -246,11 +247,11 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
         frame,
         layout.current,
         &current_title,
-        &app.entries,
+        &tab.entries,
         list::ListDecor {
             selected: current_selected,
-            marks: &app.marks,
-            filter: app.filter.as_deref(),
+            marks: &tab.marks,
+            filter: tab.filter.as_deref(),
             empty_text,
         },
         theme,
@@ -287,8 +288,9 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &AppState) {
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
     let theme = app.theme;
+    let tab = app.tab();
     let mut spans = Vec::new();
-    if let Some(error) = app.status_error.as_ref().or(app.config_error.as_ref()) {
+    if let Some(error) = tab.status_error.as_ref().or(app.config_error.as_ref()) {
         spans.push(Span::styled(
             format!(" {error} "),
             Style::default().fg(Color::White).bg(theme.error),
@@ -330,7 +332,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         ));
         spans.push(Span::raw(" "));
     }
-    if let Some(input) = &app.filter_input {
+    if let Some(input) = &tab.filter_input {
         spans.push(Span::styled(
             format!(" /{input}█ "),
             Style::default()
@@ -341,7 +343,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::raw(" "));
     }
     spans.push(Span::styled(
-        app.cwd.display().to_string(),
+        tab.cwd.display().to_string(),
         Style::default().add_modifier(Modifier::BOLD),
     ));
 
@@ -356,12 +358,12 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
-    if let Some(query) = &app.filter {
+    if let Some(query) = &tab.filter {
         spans.push(Span::raw(format!(" │ /{query}")));
     }
-    if !app.marks.is_empty() {
+    if !tab.marks.is_empty() {
         spans.push(Span::styled(
-            format!(" │ {} marked", app.marks.len()),
+            format!(" │ {} marked", tab.marks.len()),
             Style::default().fg(theme.mark).add_modifier(Modifier::BOLD),
         ));
     }
@@ -378,18 +380,18 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         };
         spans.push(Span::raw(format!(" │ [{}: {label}]", clipboard.label())));
     }
-    if app.show_hidden {
+    if tab.show_hidden {
         spans.push(Span::raw(" │ [hidden]"));
     }
     spans.push(Span::raw(format!(" │ sort:{}", app.sort.label())));
     if app.mouse_enabled {
         spans.push(Span::raw(" │ [mouse]"));
     }
-    if !app.entries.is_empty() {
+    if !tab.entries.is_empty() {
         spans.push(Span::raw(format!(
             " │ {}/{}",
-            app.selected + 1,
-            app.entries.len()
+            tab.selected + 1,
+            tab.entries.len()
         )));
     }
     if app.tabs.len() > 1 {
@@ -400,7 +402,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         )));
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans))
+            .style(Style::default().fg(theme.status_fg).bg(theme.status_bg)),
+        area,
+    );
 }
 
 #[cfg(test)]
@@ -470,12 +476,12 @@ mod tests {
             &[(tmp.path().to_path_buf(), None)],
             crate::config::Config::default(),
         );
-        app.entries = crate::fs::read_dir(tmp.path(), false).unwrap_or_default();
+        app.tab_mut().entries = crate::fs::read_dir(tmp.path(), false).unwrap_or_default();
 
         for (width, height) in [(0, 0), (1, 1), (2, 2), (5, 3), (20, 4), (40, 10), (100, 30)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
-            app.views.push(crate::viewer::View::Help);
+            app.views.push(crate::viewer::View::Help(0));
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
             app.views.pop();
             app.modal = Some(crate::ui::modal::ModalState::ConfirmRun {

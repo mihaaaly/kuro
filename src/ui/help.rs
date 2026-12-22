@@ -22,9 +22,20 @@ const VIEWER_NOTES: &[(&str, &str)] = &[
     ("Modals/inputs", "Enter confirm · Esc cancel · Ctrl+U clear"),
 ];
 
-/// Renders the keybinding overlay centered on the screen. `bindings` comes
-/// from [`crate::config::KeyMap::help_entries`] so remapped keys are shown.
-pub fn render(frame: &mut Frame, area: Rect, bindings: &[(String, String)], theme: Theme) {
+/// Total content lines rendered inside the help overlay (excluding the pinned footer).
+pub fn total_lines(binding_count: usize) -> usize {
+    binding_count + VIEWER_NOTES.len()
+}
+
+/// Renders the scrollable keybinding overlay centered on the screen. `bindings`
+/// comes from [`crate::config::KeyMap::help_entries`] so remapped keys are shown.
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    bindings: &[(String, String)],
+    scroll: usize,
+    theme: Theme,
+) {
     let width = area.width.saturating_sub(4).clamp(1, 78);
     let height = area.height.saturating_sub(2).clamp(3, 34);
     let rect = Rect::new(
@@ -41,7 +52,7 @@ pub fn render(frame: &mut Frame, area: Rect, bindings: &[(String, String)], them
         .max()
         .unwrap_or(0)
         .max(12);
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(bindings.len() + VIEWER_NOTES.len());
     for (keys, description) in bindings {
         lines.push(Line::from(vec![
             ratatui::text::Span::styled(
@@ -64,13 +75,40 @@ pub fn render(frame: &mut Frame, area: Rect, bindings: &[(String, String)], them
             ratatui::text::Span::raw(*description),
         ]));
     }
-    lines.push(Line::styled(
-        " Press any key to close",
-        Style::default().fg(theme.muted),
-    ));
+
+    let inner_height = usize::from(rect.height.saturating_sub(2));
+    let total = lines.len();
+    let list_height = inner_height.saturating_sub(1);
+    let max_scroll = total.saturating_sub(list_height);
+    let offset = scroll.min(max_scroll);
+    let end = (offset + list_height).min(total);
+
+    let mut visible: Vec<Line<'static>> = if list_height > 0 {
+        lines.into_iter().skip(offset).take(list_height).collect()
+    } else {
+        Vec::new()
+    };
+    if inner_height > 0 {
+        visible.push(Line::styled(
+            " j/k scroll · g/G top/bottom · q / Esc / ? close",
+            Style::default().fg(theme.muted),
+        ));
+    }
+
+    let mut title = if total > list_height && list_height > 0 {
+        format!("Help — keybindings [{}-{end}/{total}]", offset + 1)
+    } else {
+        "Help — keybindings".to_string()
+    };
+    if offset > 0 {
+        title.push_str(" ↑");
+    }
+    if end < total {
+        title.push_str(" ↓");
+    }
 
     let block = Block::bordered()
         .border_style(Style::default().fg(theme.border))
-        .title("Help — keybindings");
-    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
+        .title(title);
+    frame.render_widget(Paragraph::new(Text::from(visible)).block(block), rect);
 }

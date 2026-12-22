@@ -1,6 +1,7 @@
 //! Incremental filter helpers and the generation-cancelled recursive
 //! filename search worker.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -233,12 +234,13 @@ fn default_walk(
     results_tx: &Sender<SearchUpdate>,
 ) -> Result<(), String> {
     let query_lower = query.to_lowercase();
-    let mut stack = vec![root.to_path_buf()];
+    let skip_git = !query_lower.contains(".git");
+    let mut queue = VecDeque::from([root.to_path_buf()]);
     let mut batch = Vec::new();
     let mut total = 0usize;
     let mut truncated = false;
 
-    while let Some(dir) = stack.pop() {
+    while let Some(dir) = queue.pop_front() {
         if cancelled(generation, current_generation, stop) {
             return Ok(());
         }
@@ -263,6 +265,9 @@ fn default_walk(
             };
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = file_type.is_dir();
+            if is_dir && skip_git && name == ".git" {
+                continue;
+            }
             if is_dir || file_type.is_file() || file_type.is_symlink() {
                 let path = entry.path();
                 if name.to_lowercase().contains(&query_lower) {
@@ -278,7 +283,7 @@ fn default_walk(
                     }
                 }
                 if is_dir {
-                    stack.push(path);
+                    queue.push_back(path);
                 }
             }
             if batch.len() >= SEARCH_BATCH_SIZE {
@@ -373,6 +378,22 @@ mod tests {
         matches.sort_by(|a, b| a.path.cmp(&b.path));
         let names: Vec<&str> = matches.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["NEEDLE_b.rs", "needle_a.txt"]);
+    }
+
+    #[test]
+    fn bfs_surfaces_shallow_matches_and_skips_git_dir() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".git/objects")).unwrap();
+        fs::write(tmp.path().join(".git/objects/needle_git.txt"), b"x").unwrap();
+        fs::create_dir_all(tmp.path().join("deep/sub")).unwrap();
+        fs::write(tmp.path().join("deep/sub/needle_deep.txt"), b"x").unwrap();
+        fs::write(tmp.path().join("needle_root.txt"), b"x").unwrap();
+
+        let worker = SearchWorker::spawn();
+        let generation = worker.request(tmp.path(), "needle");
+        let matches = recv_until_done(&worker, generation);
+        let names: Vec<&str> = matches.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["needle_root.txt", "needle_deep.txt"]);
     }
 
     #[test]

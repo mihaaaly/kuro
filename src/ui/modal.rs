@@ -374,7 +374,9 @@ pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme) {
     let rect = centered_rect(area, width, height.min(area.height));
     frame.render_widget(Clear, rect);
 
-    let block = Block::bordered().title(title);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(title);
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 }
 

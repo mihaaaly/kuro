@@ -243,19 +243,11 @@ impl OperationWorker {
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_slot = Arc::clone(&slot);
-        let thread_cancel = Arc::clone(&current_cancel);
         let thread_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("op-worker".into())
             .spawn(move || {
-                worker_loop(
-                    wake_rx,
-                    thread_slot,
-                    results_tx,
-                    reply_rx,
-                    thread_cancel,
-                    thread_stop,
-                );
+                worker_loop(wake_rx, thread_slot, results_tx, reply_rx, thread_stop);
             })
             .expect("failed to spawn operation worker thread");
 
@@ -355,7 +347,6 @@ fn worker_loop(
     slot: Arc<Mutex<Option<OpRequest>>>,
     results_tx: Sender<OpEvent>,
     reply_rx: Receiver<ConflictChoice>,
-    _current_cancel: CancelSlot,
     stop: Arc<AtomicBool>,
 ) {
     loop {
@@ -388,10 +379,8 @@ fn worker_loop(
             let _ = send_event(&results_tx, finished, &stop);
             continue;
         }
-        match wake_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(()) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        if wake_rx.recv().is_err() {
+            break;
         }
     }
 }
@@ -582,8 +571,8 @@ fn same_device(source: &Path, dest_dir: &Path) -> io::Result<bool> {
 }
 
 fn validate_dest_dir(dest_dir: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(dest_dir)?;
-    if metadata.file_type().is_dir() {
+    let metadata = fs::metadata(dest_dir)?;
+    if metadata.is_dir() {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -624,29 +613,27 @@ fn run_transfer(ctx: &mut Ctx, sources: &[PathBuf], dest_dir: &Path, moving: boo
     if let Err(err) = validate_dest_dir(dest_dir) {
         return error_result(format!("{}: {err}", dest_dir.display()));
     }
-    let (bytes_total, entries_total) = match measure_sources(sources) {
-        Ok(totals) => totals,
-        Err(err) => return error_result(err.to_string()),
-    };
-    if moving {
-        let mut required = 0u64;
-        for source in sources {
+    let mut bytes_total = 0u64;
+    let mut entries_total = 0u64;
+    let mut required = 0u64;
+    for source in sources {
+        let (source_bytes, source_entries) = match ops::measure_tree(source) {
+            Ok(totals) => totals,
+            Err(err) => return error_result(err.to_string()),
+        };
+        bytes_total = bytes_total.saturating_add(source_bytes);
+        entries_total = entries_total.saturating_add(source_entries);
+        if moving {
             match same_device(source, dest_dir) {
                 Ok(true) => {}
-                Ok(false) => {
-                    let (bytes, _) = match ops::measure_tree(source) {
-                        Ok(totals) => totals,
-                        Err(err) => return error_result(err.to_string()),
-                    };
-                    required = required.saturating_add(bytes);
-                }
+                Ok(false) => required = required.saturating_add(source_bytes),
                 Err(err) => return error_result(err.to_string()),
             }
+        } else {
+            required = required.saturating_add(source_bytes);
         }
-        if let Err(err) = ops::ensure_free_space(dest_dir, required) {
-            return error_result(err.to_string());
-        }
-    } else if let Err(err) = ops::ensure_free_space(dest_dir, bytes_total) {
+    }
+    if let Err(err) = ops::ensure_free_space(dest_dir, required) {
         return error_result(err.to_string());
     }
     ctx.progress.bytes_total = bytes_total;
@@ -895,8 +882,7 @@ fn run_batch_rename(ctx: &mut Ctx, entries: &[(PathBuf, PathBuf)]) -> OpResult {
         return error_result("no renames planned");
     }
     ctx.progress.entries_total = entries.len() as u64;
-    let no_cancel = AtomicBool::new(false);
-    match apply_rename_batch(entries, &no_cancel) {
+    match apply_rename_batch(entries, ctx.cancel) {
         Ok(()) => {
             ctx.progress.entries_done = entries.len() as u64;
             ctx.report_progress(false);
@@ -922,7 +908,7 @@ fn run_batch_rename(ctx: &mut Ctx, entries: &[(PathBuf, PathBuf)]) -> OpResult {
 }
 
 fn apply_rename_batch(renames: &[(PathBuf, PathBuf)], cancel: &AtomicBool) -> io::Result<()> {
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for (index, (from, to)) in renames.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             rollback_rename_stage(&staged);
@@ -955,11 +941,11 @@ fn apply_rename_batch(renames: &[(PathBuf, PathBuf)], cancel: &AtomicBool) -> io
                 format!("{}: {err}", from.display()),
             ));
         }
-        staged.push((from.clone(), temp, to.clone(), to.clone()));
+        staged.push((from.clone(), temp, to.clone()));
     }
 
     let mut completed: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (index, (from, temp, to, _)) in staged.iter().enumerate() {
+    for (from, temp, to) in &staged {
         if cancel.load(Ordering::SeqCst) {
             rollback_rename_all(&staged, &completed);
             return Err(ops::cancelled_error());
@@ -972,9 +958,6 @@ fn apply_rename_batch(renames: &[(PathBuf, PathBuf)], cancel: &AtomicBool) -> io
             ));
         }
         if let Err(err) = fs::rename(temp, to) {
-            // Restore the failed item's temp name before rolling back.
-            let _ = index;
-            let _ = &from;
             rollback_rename_all(&staged, &completed);
             return Err(err);
         }
@@ -983,30 +966,27 @@ fn apply_rename_batch(renames: &[(PathBuf, PathBuf)], cancel: &AtomicBool) -> io
     Ok(())
 }
 
-fn rollback_rename_stage(staged: &[(PathBuf, PathBuf, PathBuf, PathBuf)]) {
-    for (from, temp, _, _) in staged.iter().rev() {
+fn rollback_rename_stage(staged: &[(PathBuf, PathBuf, PathBuf)]) {
+    for (from, temp, _) in staged.iter().rev() {
         let _ = fs::rename(temp, from);
     }
 }
 
-fn rollback_rename_all(
-    staged: &[(PathBuf, PathBuf, PathBuf, PathBuf)],
-    completed: &[(PathBuf, PathBuf)],
-) {
+fn rollback_rename_all(staged: &[(PathBuf, PathBuf, PathBuf)], completed: &[(PathBuf, PathBuf)]) {
     // Move completed destinations back to their original locations first,
     // then restore entries that are still at their temporary names.
     for (from, _temp) in completed.iter().rev() {
         let to = staged
             .iter()
-            .find(|(staged_from, _, _, _)| staged_from == from)
-            .map(|(_, _, to, _)| to);
+            .find(|(staged_from, _, _)| staged_from == from)
+            .map(|(_, _, to)| to);
         if let Some(to) = to
             && fs::symlink_metadata(to).is_ok()
         {
             let _ = fs::rename(to, from);
         }
     }
-    for (from, temp, to, _) in staged.iter().rev() {
+    for (from, temp, to) in staged.iter().rev() {
         let at_temp = fs::symlink_metadata(temp).is_ok();
         if at_temp {
             let _ = fs::rename(temp, from);
@@ -1564,5 +1544,25 @@ mod tests {
         }
         assert!(saw_progress);
         assert!(tmp.path().join("dest/big.bin").is_file());
+    }
+
+    #[test]
+    fn copy_allows_symlinked_destination_directory() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("note.txt");
+        fs::write(&src, b"hello").unwrap();
+        let real_dest = tmp.path().join("real_dest");
+        fs::create_dir(&real_dest).unwrap();
+        let link_dest = tmp.path().join("link_dest");
+        std::os::unix::fs::symlink(&real_dest, &link_dest).unwrap();
+
+        let worker = OperationWorker::spawn();
+        let id = worker.request(OpKind::Copy {
+            sources: vec![src],
+            dest_dir: link_dest,
+        });
+        let result = finish_next(&worker, id);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(fs::read(real_dest.join("note.txt")).unwrap(), b"hello");
     }
 }

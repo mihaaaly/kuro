@@ -32,7 +32,7 @@ pub fn content_area(area: Rect) -> Rect {
 pub fn render(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     let theme = app.theme;
-    let help_rows = if matches!(app.views.last(), Some(View::Help)) {
+    let help_rows = if matches!(app.views.last(), Some(View::Help(_))) {
         Some(app.keymap.help_entries())
     } else {
         None
@@ -48,7 +48,13 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
         View::ArchiveViewer(state) => render_archive_viewer(frame, state, area, theme),
         View::PdfViewer(state) => render_pdf_viewer(frame, state, area, theme),
         View::Search(state) => render_search_panel(frame, state, area, theme),
-        View::Help => help::render(frame, area, help_rows.as_deref().unwrap_or(&[]), theme),
+        View::Help(scroll) => help::render(
+            frame,
+            area,
+            help_rows.as_deref().unwrap_or(&[]),
+            *scroll,
+            theme,
+        ),
     }
 }
 
@@ -141,7 +147,9 @@ fn render_image_metadata_overlay(
         height,
     );
     frame.render_widget(ratatui::widgets::Clear, rect);
-    let block = ratatui::widgets::Block::bordered().title("Image metadata");
+    let block = ratatui::widgets::Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title("Image metadata");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
@@ -212,16 +220,22 @@ fn render_pager(frame: &mut Frame, state: &PagerState, area: Rect, theme: Theme)
     } else {
         let total = state.lines.len();
         let number_width = total.to_string().len();
-        let highlight_lines: Vec<usize> = state
+        let highlight_lines: &[usize] = state
             .search
             .as_ref()
-            .map(|search| search.matches.clone())
-            .unwrap_or_default();
+            .map(|search| search.matches.as_slice())
+            .unwrap_or(&[]);
+        let take_limit = if state.wrap {
+            total
+        } else {
+            usize::from(content.height).max(1)
+        };
         let visible: Vec<Line<'static>> = state
             .lines
             .iter()
             .enumerate()
             .skip(state.scroll_y)
+            .take(take_limit)
             .map(|(index, line)| {
                 let mut spans = Vec::with_capacity(line.spans.len() + 1);
                 if state.line_numbers {
@@ -230,7 +244,7 @@ fn render_pager(frame: &mut Frame, state: &PagerState, area: Rect, theme: Theme)
                         Style::default().fg(theme.muted),
                     ));
                 }
-                let is_match = highlight_lines.contains(&index);
+                let is_match = highlight_lines.binary_search(&index).is_ok();
                 for span in &line.spans {
                     let mut style = span.style;
                     if is_match {
@@ -394,13 +408,15 @@ fn render_hex_viewer(frame: &mut Frame, state: &HexViewerState, area: Rect, them
         render_message(frame, content, error, theme.error);
     } else if state.loading && state.bytes.is_empty() {
         render_message(frame, content, "Loading…", theme.muted);
+    } else if state.bytes.is_empty() {
+        render_message(frame, content, "(empty file)", theme.muted);
     } else {
         let highlight = state.highlight_range();
         let rows = state.rows.min(usize::from(content.height).max(1));
         let mut lines = Vec::with_capacity(rows);
         for row in 0..rows {
             let row_start = row * HEX_BYTES_PER_ROW;
-            if row_start >= state.bytes.len() && !state.bytes.is_empty() {
+            if row_start >= state.bytes.len() {
                 break;
             }
             let row_bytes =
@@ -633,7 +649,9 @@ fn render_archive_viewer(frame: &mut Frame, state: &ArchiveViewerState, area: Re
     }
 
     if let Some(preview_area) = preview_area {
-        let block = ratatui::widgets::Block::bordered().title("Entry preview");
+        let block = ratatui::widgets::Block::bordered()
+            .border_style(Style::default().fg(theme.border))
+            .title("Entry preview");
         let inner = block.inner(preview_area);
         frame.render_widget(block, preview_area);
         if inner.width > 0 && inner.height > 0 {
@@ -706,7 +724,12 @@ fn render_pdf_viewer(frame: &mut Frame, state: &mut PdfViewerState, area: Rect, 
             render_message(frame, content, "Rendering page…", theme.warning);
         }
     } else if let Some(lines) = &state.text {
-        let visible: Vec<Line<'static>> = lines.iter().skip(state.text_scroll).cloned().collect();
+        let visible: Vec<Line<'static>> = lines
+            .iter()
+            .skip(state.text_scroll)
+            .take(usize::from(content.height).max(1))
+            .cloned()
+            .collect();
         frame.render_widget(Paragraph::new(Text::from(visible)), content);
     } else if let Some(metadata) = &state.metadata {
         let lines: Vec<Line<'static>> = metadata

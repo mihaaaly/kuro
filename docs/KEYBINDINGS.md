@@ -27,7 +27,7 @@ active bindings, including your custom remaps and custom actions (see
 | `p` | `paste` | paste clipboard |
 | `c` | `duplicate` | duplicate entry |
 | `D` | `trash` | delete (trash by default) |
-| `Shift+D` | `delete_permanent` | permanent delete |
+| `Alt+d` | `delete_permanent` | permanent delete |
 | `u` | `undo` | undo operation |
 | `U` | `redo` | redo operation |
 | `B` | `batch_rename` | batch rename marked entries |
@@ -62,7 +62,7 @@ active bindings, including your custom remaps and custom actions (see
 Notes:
 
 - `d` and `y` share the internal file clipboard; `D` sends entries to the desktop
-  trash (or `~/.Trash` on macOS), and `Shift+D` is the explicit permanent delete.
+  trash (or `~/.Trash` on macOS), and `Alt+d` is the explicit permanent delete.
   Setting `[delete] use_trash = false` makes `D` ask for permanent deletion too.
 - `Enter` uses the file-kind dispatch and configured handler registry described in
   [`README.md`](../README.md#terminal-only-behavior). `x` always opens the hex viewer.

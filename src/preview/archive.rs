@@ -4,6 +4,7 @@
 //! thread. Entry names are normalized and validated; traversal, absolute
 //! paths, symlinks, and extraction bombs are rejected or capped.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -116,9 +117,9 @@ fn detect_format(path: &Path) -> ArchiveFormat {
     match ext.as_str() {
         "zip" => ArchiveFormat::Zip,
         "tar" => ArchiveFormat::Tar,
-        "tar.gz" | "tgz" => ArchiveFormat::TarGz,
-        "tar.xz" | "txz" => ArchiveFormat::TarXz,
-        "tar.zst" | "tzst" | "tar.zstd" => ArchiveFormat::TarZst,
+        "tgz" => ArchiveFormat::TarGz,
+        "txz" => ArchiveFormat::TarXz,
+        "tzst" => ArchiveFormat::TarZst,
         "gz" if name.ends_with(".tar.gz") => ArchiveFormat::TarGz,
         "xz" if name.ends_with(".tar.xz") => ArchiveFormat::TarXz,
         "zst" | "zstd" if name.ends_with(".tar.zst") || name.ends_with(".tar.zstd") => {
@@ -128,8 +129,8 @@ fn detect_format(path: &Path) -> ArchiveFormat {
         "xz" => ArchiveFormat::Xz,
         "zst" | "zstd" => ArchiveFormat::Zst,
         _ => {
-            // Magic-byte fallback for extensionless files.
-            let magic = read_magic(path, 8).unwrap_or_default();
+            // Magic-byte fallback for extensionless files (263 bytes covers tar "ustar" at offset 257).
+            let magic = read_magic(path, 263).unwrap_or_default();
             if magic.starts_with(&[0x50, 0x4b, 0x03, 0x04])
                 || magic.starts_with(&[0x50, 0x4b, 0x05, 0x06])
             {
@@ -557,56 +558,137 @@ fn extract_directory(
     if children.len() > MAX_ARCHIVE_EXTRACT_ENTRIES {
         return Err("archive directory exceeds extraction entry limit".to_string());
     }
+    let wanted: HashSet<String> = children
+        .iter()
+        .filter(|child| !child.is_dir && !child.is_symlink && child.path != entry_dir)
+        .map(|child| child.path.clone())
+        .collect();
     match fs::create_dir(target) {
         Ok(()) => {}
         Err(err) => return Err(format!("{}: {err}", target.display())),
     }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+
     let mut total_written = 0u64;
     let mut written_paths = Vec::new();
-    let cleanup = |target: &Path, written_paths: &[PathBuf]| {
+    let result = extract_directory_entries(
+        archive_path,
+        &prefix,
+        target,
+        &wanted,
+        cancel,
+        &mut total_written,
+        &mut written_paths,
+    );
+    if let Err(err) = result {
         for path in written_paths.iter().rev() {
             let _ = fs::remove_file(path);
         }
         let _ = fs::remove_dir_all(target);
-    };
-    for child in children {
-        if cancel() {
-            cleanup(target, &written_paths);
-            return Err("extraction cancelled".to_string());
-        }
-        if child.is_dir || child.is_symlink || child.path == entry_dir {
-            continue;
-        }
-        let suffix = &child.path[prefix.len()..];
-        let relative = Path::new(suffix);
-        if let Err(err) = ensure_safe_parent(target, relative) {
-            cleanup(target, &written_paths);
-            return Err(err);
-        }
-        let output = target.join(relative);
-        if let Err(err) = ensure_absent(&output) {
-            cleanup(target, &written_paths);
-            return Err(err);
-        }
-        if let Some(parent) = output.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            cleanup(target, &written_paths);
-            return Err(format!("{}: {err}", parent.display()));
-        }
-        if let Err(err) = write_file_entry(
-            archive_path,
-            &child.path,
-            &output,
-            cancel,
-            &mut total_written,
-        ) {
-            cleanup(target, &written_paths);
-            return Err(err);
-        }
-        written_paths.push(output);
+        return Err(err);
     }
     Ok(())
+}
+
+fn prepare_extracted_file(target: &Path, suffix: &str) -> Result<(PathBuf, File), String> {
+    let relative = Path::new(suffix);
+    ensure_safe_parent(target, relative)?;
+    let output_path = target.join(relative);
+    ensure_absent(&output_path)?;
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    }
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output_path)
+        .map_err(|err| format!("{}: {err}", output_path.display()))?;
+    Ok((output_path, output))
+}
+
+fn extract_directory_entries(
+    archive_path: &Path,
+    prefix: &str,
+    target: &Path,
+    wanted: &HashSet<String>,
+    cancel: impl Fn() -> bool + Copy,
+    total_written: &mut u64,
+    written_paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let format = detect_format(archive_path);
+    match format {
+        ArchiveFormat::Zip => {
+            let file = File::open(archive_path).map_err(|err| err.to_string())?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|err| err.to_string())?;
+            let mut indices = Vec::new();
+            for index in 0..archive.len() {
+                if cancel() {
+                    return Err("extraction cancelled".to_string());
+                }
+                let entry = archive.by_index_raw(index).map_err(|err| err.to_string())?;
+                if entry.is_dir() || entry.is_symlink() {
+                    continue;
+                }
+                let raw_name = entry.name().map_err(|err| err.to_string())?.into_owned();
+                if let Some(normalized) = normalize_entry_path(raw_name.trim_end_matches('/'))
+                    && wanted.contains(&normalized)
+                {
+                    indices.push((index, normalized));
+                }
+            }
+            for (index, normalized) in indices {
+                if cancel() {
+                    return Err("extraction cancelled".to_string());
+                }
+                let suffix = &normalized[prefix.len()..];
+                let (output_path, mut output) = prepare_extracted_file(target, suffix)?;
+                written_paths.push(output_path);
+                let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
+                copy_reader(&mut entry, &mut output, &normalized, cancel, total_written)?;
+                output.flush().map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        }
+        ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarZst => {
+            let reader = open_tar_reader(archive_path, format)?;
+            let limited = reader.take(MAX_ARCHIVE_LIST_SCAN_BYTES);
+            let mut archive = Archive::new(limited);
+            let iterator = archive.entries().map_err(|err| err.to_string())?;
+            for item in iterator {
+                if cancel() {
+                    return Err("extraction cancelled".to_string());
+                }
+                let mut entry = item.map_err(|err| err.to_string())?;
+                let entry_type = entry.header().entry_type();
+                if entry_type.is_dir() || entry_type.is_symlink() || entry_type.is_hard_link() {
+                    continue;
+                }
+                let raw_path = entry
+                    .path()
+                    .map_err(|err| err.to_string())?
+                    .to_string_lossy()
+                    .into_owned();
+                if let Some(normalized) = normalize_entry_path(raw_path.trim_end_matches('/'))
+                    && wanted.contains(&normalized)
+                {
+                    let suffix = &normalized[prefix.len()..];
+                    let (output_path, mut output) = prepare_extracted_file(target, suffix)?;
+                    written_paths.push(output_path);
+                    copy_reader(&mut entry, &mut output, &normalized, cancel, total_written)?;
+                    output.flush().map_err(|err| err.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        ArchiveFormat::Gz | ArchiveFormat::Xz | ArchiveFormat::Zst | ArchiveFormat::Unsupported => {
+            Err("archive format does not support directory extraction".to_string())
+        }
+    }
 }
 
 fn write_file_entry(
@@ -1047,5 +1129,36 @@ mod tests {
         let (bytes, truncated) = read_entry_bounded(&path, "bomb.txt", 1024).unwrap();
         assert_eq!(bytes.len(), 1024);
         assert!(truncated);
+    }
+
+    #[test]
+    fn extensionless_tar_is_detected_by_ustar_magic() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("archive_without_ext");
+        {
+            let file = File::create(&path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let data = b"hello ustar";
+            let mut header = tar::Header::new_ustar();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "pkg/file.txt", &data[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let listing = list_archive(&path).unwrap();
+        assert_eq!(listing.format, "tar");
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].path, "pkg/file.txt");
+
+        let dest = tmp.path().join("out");
+        fs::create_dir(&dest).unwrap();
+        let extracted = extract_entry(&path, "pkg", &dest, || false).unwrap();
+        assert_eq!(
+            fs::read(extracted.join("file.txt")).unwrap(),
+            b"hello ustar"
+        );
     }
 }

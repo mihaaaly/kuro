@@ -124,7 +124,9 @@ pub fn render(
         ),
         usize::from(area.width.saturating_sub(2)),
     );
-    let block = Block::bordered().title(title);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title(title);
 
     if entries.is_empty() {
         frame.render_widget(

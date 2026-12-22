@@ -359,36 +359,37 @@ impl SortConfig {
             };
             group
                 .then(ordering)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| cmp_ignore_case(&a.name, &b.name))
                 .then_with(|| a.name.cmp(&b.name))
         });
     }
 }
 
+fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn compare_key(a: &FileEntry, b: &FileEntry, key: SortKey) -> Ordering {
     match key {
-        SortKey::Name => a
-            .name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name)),
+        SortKey::Name => cmp_ignore_case(&a.name, &b.name).then_with(|| a.name.cmp(&b.name)),
         SortKey::Size => a.size.cmp(&b.size),
         SortKey::Mtime => a.mtime.cmp(&b.mtime),
         SortKey::Extension => {
             let ext_a = extension_of(&a.name);
             let ext_b = extension_of(&b.name);
-            ext_a
-                .cmp(&ext_b)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            cmp_ignore_case(ext_a, ext_b)
+                .then_with(|| cmp_ignore_case(&a.name, &b.name))
                 .then_with(|| a.name.cmp(&b.name))
         }
     }
 }
 
-fn extension_of(name: &str) -> String {
+fn extension_of(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => ext.to_lowercase(),
-        _ => String::new(),
+        Some((stem, ext)) if !stem.is_empty() => ext,
+        _ => "",
     }
 }
 

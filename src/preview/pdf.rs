@@ -6,11 +6,14 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{Cursor, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use lru::LruCache;
@@ -43,6 +46,8 @@ pub const PDF_RENDER_DPI: u32 = 144;
 pub const MAX_PDF_PAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum page count discovered by scanning PDF bytes.
 const MAX_PDF_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum wall-clock time allowed for an external PDF tool (`pdftoppm`, `pdftotext`, `pdfinfo`).
+const PDF_TOOL_TIMEOUT_MS: u64 = 15_000;
 /// Explicit cache caps for rendered PDF pages and page counts.
 pub const PDF_PAGE_CACHE_CAPACITY: usize = 4;
 pub const PDF_COUNT_CACHE_CAPACITY: usize = 16;
@@ -96,37 +101,146 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
     None
 }
 
-fn run_tool(program: &Path, args: &[OsString], max_stdout: usize) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: plain kill(2) targeting the child's dedicated process group.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_tool_cancellable(
+    program: &Path,
+    args: &[OsString],
+    max_stdout: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|err| format!("{}: {err}", program.display()))?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "failed to capture tool stdout".to_string())?;
-    let mut bytes = Vec::new();
-    stdout
-        .take((max_stdout as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| err.to_string())?;
-    if bytes.len() > max_stdout {
-        let _ = child.kill();
-        let _ = child.wait();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let overflow = Arc::new(AtomicBool::new(false));
+    let reader_bytes = Arc::clone(&bytes);
+    let reader_overflow = Arc::clone(&overflow);
+    let reader = thread::Builder::new()
+        .name("pdf-tool-reader".into())
+        .spawn(move || {
+            let mut stdout = stdout;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut buffer = reader_bytes
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let limit = max_stdout.saturating_add(1);
+                        let room = limit.saturating_sub(buffer.len());
+                        if room > 0 {
+                            let take = room.min(n);
+                            buffer.extend_from_slice(&chunk[..take]);
+                        }
+                        if buffer.len() > max_stdout {
+                            reader_overflow.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|err| format!("failed to start tool reader: {err}"))?;
+
+    let deadline = Instant::now() + Duration::from_millis(PDF_TOOL_TIMEOUT_MS);
+    let mut status = None;
+    let mut timed_out = false;
+    let mut was_cancelled = false;
+    let mut wait_error = None;
+    loop {
+        if cancelled() {
+            was_cancelled = true;
+            terminate_child(&mut child);
+            break;
+        }
+        if overflow.load(Ordering::SeqCst) {
+            terminate_child(&mut child);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(finished)) => {
+                status = Some(finished);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                wait_error = Some(err.to_string());
+                terminate_child(&mut child);
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            terminate_child(&mut child);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    kill_process_group(child.id());
+    let _ = reader.join();
+
+    if was_cancelled {
+        return Err("PDF tool cancelled".to_string());
+    }
+    if let Some(err) = wait_error {
+        return Err(err);
+    }
+    if timed_out {
+        return Err(format!(
+            "{} timed out after {PDF_TOOL_TIMEOUT_MS} ms",
+            program.display()
+        ));
+    }
+    let data = bytes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if data.len() > max_stdout {
         return Err(format!(
             "{} output exceeded {} byte limit",
             program.display(),
             max_stdout
         ));
     }
-    let status = child.wait().map_err(|err| err.to_string())?;
-    if status.success() {
-        Ok(bytes)
-    } else {
-        Err(format!("{} exited with {status}", program.display()))
+    match status {
+        Some(status) if status.success() => Ok(data),
+        Some(status) => Err(format!("{} exited with {status}", program.display())),
+        None => Err(format!("{} terminated unexpectedly", program.display())),
     }
 }
 
@@ -230,25 +344,44 @@ fn tool_path_arg(path: &Path) -> OsString {
     }
 }
 
-/// Bounded `pdfinfo` query with pure-Rust sniff fallback.
-pub fn pdf_page_count(path: &Path, tools: &PdfTools) -> u32 {
+/// Bounded, cancellable `pdfinfo` query with pure-Rust sniff fallback.
+pub fn pdf_page_count_cancellable(
+    path: &Path,
+    tools: &PdfTools,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> u32 {
     if let Some(pdfinfo) = &tools.pdfinfo {
         let args = vec![tool_path_arg(path)];
-        if let Ok(bytes) = run_tool(pdfinfo, &args, 64 * 1024)
+        if let Ok(bytes) = run_tool_cancellable(pdfinfo, &args, 64 * 1024, cancelled)
             && let Some(pages) = parse_pdfinfo_pages(&bytes)
         {
             return pages;
         }
     }
+    if cancelled() {
+        return 1;
+    }
     sniff_pdf_page_count(path).unwrap_or(1)
 }
 
 /// Extracts one page of text via `pdftotext`, capped at `max_bytes`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_page_text(
     path: &Path,
     page: u16,
     tools: &PdfTools,
     max_bytes: usize,
+) -> Option<(Vec<String>, bool)> {
+    extract_page_text_cancellable(path, page, tools, max_bytes, &|| false)
+}
+
+/// Extracts one page of text via `pdftotext`, capped at `max_bytes`, polling `cancelled`.
+pub fn extract_page_text_cancellable(
+    path: &Path,
+    page: u16,
+    tools: &PdfTools,
+    max_bytes: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<(Vec<String>, bool)> {
     let pdftotext = tools.pdftotext.as_ref()?;
     let page_number = page.saturating_add(1).to_string();
@@ -261,7 +394,7 @@ pub fn extract_page_text(
         tool_path_arg(path),
         OsString::from("-"),
     ];
-    let bytes = run_tool(pdftotext, &args, max_bytes).ok()?;
+    let bytes = run_tool_cancellable(pdftotext, &args, max_bytes, cancelled).ok()?;
     let truncated = bytes.len() >= max_bytes;
     let text = String::from_utf8_lossy(&bytes);
     let lines = text
@@ -313,7 +446,11 @@ impl PdfRenderer {
             .clear();
     }
 
-    pub fn page_count(&self, path: &Path) -> u32 {
+    pub fn page_count_cancellable(
+        &self,
+        path: &Path,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> u32 {
         {
             let mut cache = self
                 .counts
@@ -323,16 +460,23 @@ impl PdfRenderer {
                 return *count;
             }
         }
-        let count = pdf_page_count(path, &self.tools);
-        let mut cache = self
-            .counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.put(path.to_path_buf(), count);
+        let count = pdf_page_count_cancellable(path, &self.tools, cancelled);
+        if !cancelled() {
+            let mut cache = self
+                .counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.put(path.to_path_buf(), count);
+        }
         count
     }
 
-    fn page_source(&self, path: &Path, page: u16) -> Result<Arc<DynamicImage>, String> {
+    fn page_source(
+        &self,
+        path: &Path,
+        page: u16,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Arc<DynamicImage>, String> {
         let key = (path.to_path_buf(), page);
         {
             let mut cache = self
@@ -362,7 +506,7 @@ impl PdfRenderer {
             tool_path_arg(path),
             OsString::from("-"),
         ];
-        let bytes = run_tool(pdftoppm, &args, MAX_PDF_PAGE_BYTES)?;
+        let bytes = run_tool_cancellable(pdftoppm, &args, MAX_PDF_PAGE_BYTES, cancelled)?;
         let image = decode_pdf_png(&bytes)?;
         let image = Arc::new(image);
         let mut cache = self
@@ -375,6 +519,7 @@ impl PdfRenderer {
 
     /// Renders `page` into a terminal viewer image using the shared image
     /// pipeline (fit/zoom/pan/rotate).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn render_page(
         &self,
         image_previewer: &ImagePreviewer,
@@ -382,8 +527,27 @@ impl PdfRenderer {
         page: u16,
         params: &ViewerRenderParams,
     ) -> Result<ViewerImage, String> {
-        let source = self.page_source(path, page)?;
-        image_previewer.render_viewer_dynamic(path, source, params)
+        self.render_page_cancellable(image_previewer, path, page, params, &|| false)
+    }
+
+    /// Renders `page` with cooperative cancellation and applies `params.rotation`.
+    pub fn render_page_cancellable(
+        &self,
+        image_previewer: &ImagePreviewer,
+        path: &Path,
+        page: u16,
+        params: &ViewerRenderParams,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ViewerImage, String> {
+        let source = self.page_source(path, page, cancelled)?;
+        let rotated = match params.rotation % 4 {
+            0 => source,
+            1 => Arc::new(source.rotate90()),
+            2 => Arc::new(source.rotate180()),
+            3 => Arc::new(source.rotate270()),
+            _ => unreachable!("rotation is modulo 4"),
+        };
+        image_previewer.render_viewer_dynamic(path, rotated, params)
     }
 }
 
@@ -398,19 +562,29 @@ fn decode_pdf_png(bytes: &[u8]) -> Result<DynamicImage, String> {
 }
 
 /// Worker-side preview summary used by the browse preview pane.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn preview_summary_lines(path: &Path, tools: &PdfTools) -> Result<(Vec<String>, bool), String> {
+    preview_summary_lines_cancellable(path, tools, &|| false)
+}
+
+pub fn preview_summary_lines_cancellable(
+    path: &Path,
+    tools: &PdfTools,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(Vec<String>, bool), String> {
     if !path.is_file() {
         return Err("not a regular file".to_string());
     }
     let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
     let mut header = sniff_pdf_header(path);
-    let pages = pdf_page_count(path, tools);
+    let pages = pdf_page_count_cancellable(path, tools, cancelled);
     let mut lines = vec![format!("PDF — {} page(s), {}", pages, format_size(size))];
     if let Some(version) = header.take() {
         lines[0].push_str(&format!(", PDF {version}"));
     }
     if tools.pdftotext.is_some()
-        && let Some((text_lines, truncated)) = extract_page_text(path, 0, tools, MAX_PREVIEW_BYTES)
+        && let Some((text_lines, truncated)) =
+            extract_page_text_cancellable(path, 0, tools, MAX_PREVIEW_BYTES, cancelled)
     {
         lines.push(String::new());
         lines.push("Page 1 text:".to_string());
@@ -430,10 +604,12 @@ pub fn preview_summary_lines(path: &Path, tools: &PdfTools) -> Result<(Vec<Strin
 }
 
 fn sniff_pdf_header(path: &Path) -> Option<String> {
-    let mut file = BufReader::new(File::open(path).ok()?);
-    let mut line = String::new();
-    file.read_line(&mut line).ok()?;
-    let version = line.trim().strip_prefix("%PDF-")?.to_string();
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(32);
+    file.take(32).read_to_end(&mut buf).ok()?;
+    let first_line = buf.split(|&b| b == b'\n' || b == b'\r').next()?;
+    let text = std::str::from_utf8(first_line).ok()?;
+    let version = text.trim().strip_prefix("%PDF-")?.to_string();
     if version.is_empty() {
         None
     } else {
@@ -442,7 +618,23 @@ fn sniff_pdf_header(path: &Path) -> Option<String> {
 }
 
 /// Preview pane provider for PDFs.
-pub struct PdfPreviewer;
+pub struct PdfPreviewer {
+    tools: PdfTools,
+}
+
+impl PdfPreviewer {
+    pub fn new() -> Self {
+        Self {
+            tools: PdfTools::detect(),
+        }
+    }
+}
+
+impl Default for PdfPreviewer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Previewer for PdfPreviewer {
     fn can_handle(&self, entry: &crate::fs::FileEntry) -> bool {
@@ -456,8 +648,16 @@ impl Previewer for PdfPreviewer {
     }
 
     fn preview(&self, entry: &crate::fs::FileEntry) -> PreviewContent {
-        let tools = PdfTools::detect();
-        match preview_summary_lines(&entry.path, &tools) {
+        self.preview_cancellable(entry, &super::PreviewContext::default(), &|| false)
+    }
+
+    fn preview_cancellable(
+        &self,
+        entry: &crate::fs::FileEntry,
+        _ctx: &super::PreviewContext,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> PreviewContent {
+        match preview_summary_lines_cancellable(&entry.path, &self.tools, cancelled) {
             Ok((lines, truncated)) => PreviewContent::Text {
                 lines: lines.into_iter().map(ratatui::text::Line::raw).collect(),
                 truncated,
@@ -572,5 +772,38 @@ mod tests {
             renderer.counts.lock().unwrap().cap().get(),
             PDF_COUNT_CACHE_CAPACITY
         );
+    }
+
+    #[test]
+    fn sniff_pdf_header_is_bounded_for_newline_free_files() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("fake.pdf");
+        fs::write(&path, vec![b'X'; 128 * 1024]).unwrap();
+        assert_eq!(sniff_pdf_header(&path), None);
+    }
+
+    #[test]
+    fn render_page_applies_rotation() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("doc.pdf");
+        fs::write(&path, b"%PDF-1.7\n").unwrap();
+        let renderer = PdfRenderer::new(PdfTools::disabled());
+        let img = DynamicImage::new_rgba8(40, 20);
+        renderer
+            .pages
+            .lock()
+            .unwrap()
+            .put((path.clone(), 0), Arc::new(img));
+
+        let previewer = ImagePreviewer::default();
+        let params = ViewerRenderParams {
+            viewport: ratatui::layout::Size::new(40, 20),
+            rotation: 1,
+            zoom: crate::preview::image::ZoomMode::Fit,
+            pan: (0, 0),
+            frame: 0,
+        };
+        let rendered = renderer.render_page(&previewer, &path, 0, &params).unwrap();
+        assert_eq!(rendered.image_size, (20, 40));
     }
 }

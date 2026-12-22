@@ -1,5 +1,5 @@
 
-           ┌Help — keybindings──────────────────────────────────────────────────────────┐
+           ┌Help — keybindings [1-25/54] ↓──────────────────────────────────────────────┐
            │ j, Down          move selection down                                       │
            │ k, Up            move selection up                                         │
            │ h, Left          go to parent directory                                    │
@@ -17,7 +17,7 @@
            │ p                paste clipboard                                           │
            │ c                duplicate entry                                           │
            │ D                delete (trash by default)                                 │
-           │ Shift+D          permanent delete                                          │
+           │ Alt+d            permanent delete                                          │
            │ u                undo operation                                            │
            │ U                redo operation                                            │
            │ B                batch rename marked entries                               │
@@ -25,5 +25,5 @@
            │ L                create symbolic link                                      │
            │ T                touch entry                                               │
            │ Y                copy path to terminal clipboard                           │
-           │ /                filter current directory                                  │
+           │ j/k scroll · g/G top/bottom · q / Esc / ? close                            │
            └────────────────────────────────────────────────────────────────────────────┘

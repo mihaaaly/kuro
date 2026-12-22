@@ -1073,7 +1073,7 @@ impl ActionId {
             Self::Paste => &["p"],
             Self::Duplicate => &["c"],
             Self::Trash => &["D"],
-            Self::DeletePermanent => &["Shift+D"],
+            Self::DeletePermanent => &["Alt+d"],
             Self::Undo => &["u"],
             Self::Redo => &["U"],
             Self::BatchRename => &["B"],
@@ -1362,11 +1362,6 @@ impl CommandSpec {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let selected = if selected.is_empty() {
-                    path.clone()
-                } else {
-                    selected
-                };
                 Self::Argv(
                     argv.iter()
                         .map(|arg| expand_placeholders(arg, &path, &dir, &name, &selected))
@@ -1428,8 +1423,6 @@ fn expand_placeholders(
             Some((dir, value))
         } else if let Some(value) = tail.strip_prefix("{name}") {
             Some((name, value))
-        } else if let Some(value) = tail.strip_prefix("{selected}") {
-            Some((selected, value))
         } else {
             tail.strip_prefix("{selected}")
                 .map(|value| (selected, value))

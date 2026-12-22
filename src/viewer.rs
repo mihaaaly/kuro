@@ -28,7 +28,7 @@ pub enum View {
     ArchiveViewer(ArchiveViewerState),
     PdfViewer(PdfViewerState),
     Search(SearchPanelState),
-    Help,
+    Help(usize),
 }
 
 /// Streaming recursive-search results panel.

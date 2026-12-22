@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui_image::protocol::StatefulProtocol;
@@ -18,17 +18,49 @@ use crate::ui::theme::Theme;
 
 /// Renders the preview pane for the currently selected entry.
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState) {
-    if let PreviewContent::Image(image) = &app.preview {
-        render_image(frame, area, image);
+    let tab = app.tab();
+    if let PreviewContent::Image(image) = &tab.preview {
+        render_image(frame, area, image, app.theme);
         return;
     }
 
-    let all_lines = build_lines_with(&app.preview, app.theme, app.preview_text_cap);
-    let total = all_lines.len();
     let inner_height = usize::from(area.height.saturating_sub(2)).max(1);
-    let max_scroll = total.saturating_sub(inner_height);
-    let scroll = usize::from(app.preview_scroll).min(max_scroll);
-    let end = (scroll + inner_height).min(total);
+    let (total, scroll, end, visible) = match &tab.preview {
+        PreviewContent::Text { lines, truncated } => {
+            let total = lines.len() + usize::from(*truncated);
+            let max_scroll = total.saturating_sub(inner_height);
+            let scroll = usize::from(tab.preview_scroll).min(max_scroll);
+            let end = (scroll + inner_height).min(total);
+            let mut visible = Vec::with_capacity(end.saturating_sub(scroll));
+            let text_end = end.min(lines.len());
+            if scroll < text_end {
+                visible.extend(lines[scroll..text_end].iter().cloned());
+            }
+            if *truncated && end > lines.len() {
+                visible.push(Line::styled(
+                    format!(
+                        "(truncated at {})",
+                        fs::format_size(app.preview_text_cap as u64)
+                    ),
+                    Style::default().fg(app.theme.muted),
+                ));
+            }
+            (total, scroll, end, visible)
+        }
+        other => {
+            let all_lines = build_lines_with(other, app.theme, app.preview_text_cap);
+            let total = all_lines.len();
+            let max_scroll = total.saturating_sub(inner_height);
+            let scroll = usize::from(tab.preview_scroll).min(max_scroll);
+            let end = (scroll + inner_height).min(total);
+            let visible: Vec<Line<'static>> = all_lines
+                .into_iter()
+                .skip(scroll)
+                .take(inner_height)
+                .collect();
+            (total, scroll, end, visible)
+        }
+    };
     let mut title = if total == 0 {
         "Preview".to_string()
     } else {
@@ -40,18 +72,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState) {
     if end < total {
         title.push_str(" ↓");
     }
-    let block = Block::bordered().title(title);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(app.theme.border))
+        .title(title);
 
-    let visible: Vec<Line<'static>> = all_lines.into_iter().skip(scroll).collect();
     frame.render_widget(Paragraph::new(Text::from(visible)).block(block), area);
 }
 
-fn dim(text: impl Into<String>) -> Line<'static> {
-    Line::styled(text.into(), Style::default().fg(Color::DarkGray))
+fn dim(text: impl Into<String>, theme: Theme) -> Line<'static> {
+    Line::styled(text.into(), Style::default().fg(theme.muted))
 }
 
-fn render_image(frame: &mut Frame, area: Rect, image: &ImagePreview) {
-    let block = Block::bordered().title("Preview [image]");
+fn render_image(frame: &mut Frame, area: Rect, image: &ImagePreview, theme: Theme) {
+    let block = Block::bordered()
+        .border_style(Style::default().fg(theme.border))
+        .title("Preview [image]");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -69,7 +104,7 @@ fn render_image(frame: &mut Frame, area: Rect, image: &ImagePreview) {
             &mut *state,
         );
     } else {
-        frame.render_widget(Paragraph::new(dim("Resizing image…")), inner);
+        frame.render_widget(Paragraph::new(dim("Resizing image…", theme)), inner);
     }
 }
 

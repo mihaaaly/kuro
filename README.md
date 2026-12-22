@@ -138,7 +138,7 @@ keymap and viewer controls.
 | `g` / `G`, `.` | First / last entry; toggle hidden files |
 | `a`, `r`, `c`, `T` | New entry, rename, duplicate, touch |
 | `y` / `d` / `p` | Copy / cut / paste (works with marks) |
-| `D` / `Shift+D` | Move to trash / permanent delete |
+| `D` / `Alt+d` | Move to trash / permanent delete |
 | `u` / `U` | Undo / redo operation journal |
 | `Space`, `V`, `A`, `I`, `C` | Marks, range select, mark all, invert, clear |
 | `B`, `P`, `L` | Batch rename, permissions, create symlink |
