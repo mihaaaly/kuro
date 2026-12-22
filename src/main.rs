@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn resolves_directory_file_and_extra_start_targets() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
+        let root = crate::fs::normalize_path(tmp.path());
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("file.txt"), b"x").unwrap();
         let cli = CliArgs {
@@ -737,7 +737,7 @@ mod tests {
             ],
             ..CliArgs::default()
         };
-        let targets = resolve_targets(&cli, root);
+        let targets = resolve_targets(&cli, &root);
         assert_eq!(
             targets[0],
             StartTarget {
@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(
             targets[1],
             StartTarget {
-                dir: crate::fs::normalize_path(root),
+                dir: crate::fs::normalize_path(&root),
                 select: Some("file.txt".to_string()),
             }
         );
@@ -763,11 +763,11 @@ mod tests {
             select: Some(PathBuf::from("sub")),
             ..CliArgs::default()
         };
-        let selected = resolve_targets(&select_cli, root);
+        let selected = resolve_targets(&select_cli, &root);
         assert_eq!(
             selected[0],
             StartTarget {
-                dir: crate::fs::normalize_path(root),
+                dir: crate::fs::normalize_path(&root),
                 select: Some("sub".to_string()),
             }
         );
@@ -776,11 +776,11 @@ mod tests {
             select: Some(root.join("file.txt")),
             ..CliArgs::default()
         };
-        let targets = resolve_targets(&absolute, root);
+        let targets = resolve_targets(&absolute, &root);
         assert_eq!(
             targets[0],
             StartTarget {
-                dir: crate::fs::normalize_path(root),
+                dir: crate::fs::normalize_path(&root),
                 select: Some("file.txt".to_string()),
             }
         );

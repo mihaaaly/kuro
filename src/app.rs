@@ -3743,7 +3743,11 @@ mod tests {
             Some(View::ImageViewer(state)) => {
                 assert_eq!(
                     state.current_path(),
-                    Some(tmp.path().join("image.png").as_path())
+                    Some(
+                        fs::canonicalize(tmp.path().join("image.png"))
+                            .unwrap()
+                            .as_path()
+                    )
                 );
                 assert_eq!(state.images.len(), 2);
             }
@@ -3813,7 +3817,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'))),
-            Action::RunExecutable(tool)
+            Action::RunExecutable(fs::canonicalize(tool).unwrap())
         );
     }
 
@@ -4982,7 +4986,7 @@ mod tests {
         };
         let result = WorkerResult::Pdf(Box::new(PdfRenderResult {
             generation,
-            path: path.clone(),
+            path: fs::canonicalize(&path).unwrap(),
             page: 0,
             page_count: 2,
             result: Ok(crate::preview::pdf::PdfPageContent::Text {

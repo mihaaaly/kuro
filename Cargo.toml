@@ -11,7 +11,8 @@ repository = "https://github.com/mihaaaly/kuro"
 
 [dependencies]
 crossbeam-channel = "0.5.17"
-crossterm = "0.29.0"
+# use-dev-tty avoids an edge-triggered input race that can drop keys after SIGWINCH.
+crossterm = { version = "0.29.0", features = ["use-dev-tty"] }
 encoding_rs = "0.8.44"
 flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

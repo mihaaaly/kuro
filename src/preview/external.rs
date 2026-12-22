@@ -495,8 +495,14 @@ mod tests {
         let poll_counter = Arc::new(AtomicUsize::new(0));
         let poll = Arc::clone(&poll_counter);
         let cancel = move || poll.fetch_add(1, Ordering::SeqCst) >= 3;
+        let cancellable = make_previewer(
+            vec!["sh", "-c", "sleep 5"],
+            ExternalOutput::Text,
+            5000,
+            1024,
+        );
         let start = Instant::now();
-        match slow.preview_cancellable(
+        match cancellable.preview_cancellable(
             &entry,
             &PreviewContext {
                 image_size: Size::new(20, 10),

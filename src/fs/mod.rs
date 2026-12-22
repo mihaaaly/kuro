@@ -706,27 +706,33 @@ mod tests {
 
     #[test]
     fn preserves_unicode_invalid_utf8_newline_and_escape_names() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let tmp = TempDir::new().unwrap();
-        let invalid = tmp.path().join(OsStr::from_bytes(b"bad-\xff-name.txt"));
         let newline = tmp.path().join("line\nbreak.txt");
         let escape = tmp.path().join("esc\x1b[31m.txt");
         let unicode = tmp.path().join("résumé 日本語.txt");
-        for path in [&invalid, &newline, &escape, &unicode] {
+        let mut paths = vec![newline.clone(), escape.clone(), unicode.clone()];
+        #[cfg(not(target_os = "macos"))]
+        let invalid = {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let path = tmp.path().join(OsStr::from_bytes(b"bad-\xff-name.txt"));
+            paths.push(path.clone());
+            path
+        };
+        for path in &paths {
             fs::write(path, b"x").unwrap();
         }
         let listing = read_dir_detailed(tmp.path(), false).unwrap();
-        assert_eq!(listing.entries.len(), 4);
+        assert_eq!(listing.entries.len(), paths.len());
         assert_eq!(listing.unreadable_entries, 0);
+        #[cfg(not(target_os = "macos"))]
         assert!(listing.entries.iter().any(|e| e.path == invalid));
         assert!(listing.entries.iter().any(|e| e.path == newline));
         assert!(listing.entries.iter().any(|e| e.path == escape));
         assert!(listing.entries.iter().any(|e| e.path == unicode));
         // Lossy display names stay valid UTF-8 and keep sorting deterministic.
         let sorted = read_dir(tmp.path(), false).unwrap();
-        assert_eq!(sorted.len(), 4);
+        assert_eq!(sorted.len(), paths.len());
     }
 
     #[test]

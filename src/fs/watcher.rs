@@ -304,12 +304,14 @@ mod tests {
         let watcher = FsWatcher::spawn();
         let updates = watcher.updates().clone();
         watcher.set_roots_sync(tmp.path(), None);
+        // Drain any backend startup/historical event (e.g. FSEvents on macOS).
+        let _ = updates.recv_timeout(Duration::from_millis(150));
 
         // Reading the directory and file (as previews do) must not refresh.
         let _ = fs::read_dir(tmp.path()).unwrap().count();
         let _ = fs::read(&file).unwrap();
         assert!(
-            updates.recv_timeout(Duration::from_millis(300)).is_err(),
+            updates.recv_timeout(Duration::from_millis(500)).is_err(),
             "read access should not emit a change notification"
         );
 

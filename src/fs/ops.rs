@@ -1011,17 +1011,20 @@ mod tests {
 
     #[test]
     fn handles_invalid_utf8_newline_names_and_sparse_files() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::FileExt;
 
         let tmp = TempDir::new().unwrap();
-        let odd_name = OsStr::from_bytes(b"bad-\xff-name\nline.txt");
-        let odd = tmp.path().join(odd_name);
-        fs::write(&odd, b"data").unwrap();
-        let copied = tmp.path().join("copy.bin");
-        copy(&odd, &copied).unwrap();
-        assert_eq!(fs::read(&copied).unwrap(), b"data");
+        #[cfg(not(target_os = "macos"))]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let odd_name = OsStr::from_bytes(b"bad-\xff-name\nline.txt");
+            let odd = tmp.path().join(odd_name);
+            fs::write(&odd, b"data").unwrap();
+            let copied = tmp.path().join("copy.bin");
+            copy(&odd, &copied).unwrap();
+            assert_eq!(fs::read(&copied).unwrap(), b"data");
+        }
 
         let sparse = tmp.path().join("sparse.bin");
         let file = fs::OpenOptions::new()
