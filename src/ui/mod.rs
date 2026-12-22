@@ -1,0 +1,86 @@
+//! 3-column layout, list panes, preview placeholder, and status bar.
+
+pub mod list;
+pub mod preview;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::AppState;
+use crate::fs;
+
+/// Renders the full application frame: three columns plus a bottom status bar.
+pub fn render(frame: &mut Frame, app: &AppState) {
+    let [main_area, status_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+    let [parent_area, current_area, preview_area] = Layout::horizontal([
+        Constraint::Percentage(25),
+        Constraint::Percentage(35),
+        Constraint::Percentage(40),
+    ])
+    .areas(main_area);
+
+    list::render(
+        frame,
+        parent_area,
+        "Parent",
+        &app.parent_entries,
+        app.parent_selected(),
+    );
+    let current_selected = if app.entries.is_empty() {
+        None
+    } else {
+        Some(app.selected)
+    };
+    list::render(
+        frame,
+        current_area,
+        "Current",
+        &app.entries,
+        current_selected,
+    );
+    preview::render(frame, preview_area, app);
+    render_status_bar(frame, status_area, app);
+}
+
+fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+    let mut spans = Vec::new();
+    if let Some(error) = &app.status_error {
+        spans.push(Span::styled(
+            format!(" {error} "),
+            Style::default().fg(Color::White).bg(Color::Red),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(
+        app.cwd.display().to_string(),
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+
+    if let Some(entry) = app.selected_entry() {
+        spans.push(Span::raw(" │ "));
+        let kind = if entry.is_dir { "dir" } else { "file" };
+        spans.push(Span::raw(format!("{kind} ")));
+        spans.push(Span::raw(entry.permissions_string()));
+        if !entry.is_dir {
+            spans.push(Span::raw(" "));
+            spans.push(Span::raw(fs::format_size(entry.size)));
+        }
+    }
+
+    if app.show_hidden {
+        spans.push(Span::raw(" │ [hidden]"));
+    }
+    if !app.entries.is_empty() {
+        spans.push(Span::raw(format!(
+            " │ {}/{}",
+            app.selected + 1,
+            app.entries.len()
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
