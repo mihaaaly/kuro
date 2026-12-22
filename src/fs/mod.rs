@@ -710,23 +710,27 @@ mod tests {
         let newline = tmp.path().join("line\nbreak.txt");
         let escape = tmp.path().join("esc\x1b[31m.txt");
         let unicode = tmp.path().join("résumé 日本語.txt");
-        let mut paths = vec![newline.clone(), escape.clone(), unicode.clone()];
         #[cfg(not(target_os = "macos"))]
         let invalid = {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
-            let path = tmp.path().join(OsStr::from_bytes(b"bad-\xff-name.txt"));
-            paths.push(path.clone());
-            path
+            Some(tmp.path().join(OsStr::from_bytes(b"bad-\xff-name.txt")))
         };
+        #[cfg(target_os = "macos")]
+        let invalid: Option<std::path::PathBuf> = None;
+        let mut paths = vec![newline.clone(), escape.clone(), unicode.clone()];
+        if let Some(path) = &invalid {
+            paths.push(path.clone());
+        }
         for path in &paths {
             fs::write(path, b"x").unwrap();
         }
         let listing = read_dir_detailed(tmp.path(), false).unwrap();
         assert_eq!(listing.entries.len(), paths.len());
         assert_eq!(listing.unreadable_entries, 0);
-        #[cfg(not(target_os = "macos"))]
-        assert!(listing.entries.iter().any(|e| e.path == invalid));
+        if let Some(invalid) = &invalid {
+            assert!(listing.entries.iter().any(|e| e.path == *invalid));
+        }
         assert!(listing.entries.iter().any(|e| e.path == newline));
         assert!(listing.entries.iter().any(|e| e.path == escape));
         assert!(listing.entries.iter().any(|e| e.path == unicode));
