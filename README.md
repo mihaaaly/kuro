@@ -21,6 +21,11 @@ workers and bounded resource usage.
 
 ## Why kuro?
 
+I built kuro because I run coding agents in the terminal all day, and I wanted a file
+manager that keeps up with that workflow. It runs happily in a tmux pane next to an agent
+session or standalone in a plain terminal, so jumping between files without leaving the
+keyboard or breaking focus is one keystroke away.
+
 Most terminal file managers delegate previews and opening to scripts and external tools,
 or keep to basic two-pane browsing. kuro bundles asynchronous previews, in-terminal
 viewers, and undoable file operations with conflict prompts into one fast Rust binary with
