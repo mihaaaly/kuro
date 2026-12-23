@@ -323,7 +323,12 @@ fn pty_content_search_opens_hit_and_cancels_with_escape() {
     session.send_text("needle");
     session.send_key("Enter");
     session.send_key("Esc");
-    let screen = session.wait_for_screen("Current:", TIMEOUT);
+    // The browse view behind the input modal also contains "Current:", so wait
+    // until the modal is gone and the browse view is actually restored before
+    // sending the quit key.
+    let screen = session.wait_for(TIMEOUT, |screen, _| {
+        screen.contains("Current:") && !screen.contains("Content search")
+    });
     assert!(
         screen.contains("notes.txt"),
         "browse view should be restored after cancel: {screen}"
