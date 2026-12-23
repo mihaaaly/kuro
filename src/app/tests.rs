@@ -2670,9 +2670,13 @@ fn session_persistence_roundtrips_tabs_history_sort_theme_and_commands() {
 #[test]
 fn pdf_preview_pages_step_and_clamp_in_browse_pane() {
     let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join("doc.pdf");
+    // Canonicalize the root so the manually set preview target matches the
+    // canonical paths produced by directory listings (on macOS /var is a
+    // symlink to /private/var).
+    let root = crate::fs::normalize_path(tmp.path());
+    let path = root.join("doc.pdf");
     fs::write(&path, b"%PDF-1.7\n").unwrap();
-    let mut app = settled_app(tmp.path());
+    let mut app = settled_app(&root);
     let worker =
         crate::preview::worker::PreviewWorker::spawn(crate::preview::PreviewRegistry::new());
     app.attach_preview_worker(worker);
