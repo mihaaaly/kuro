@@ -1,5 +1,6 @@
 //! File opening, fullscreen viewers, and worker result application.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -7,6 +8,8 @@ use ratatui::layout::{Rect, Size};
 
 use crate::config::{HandlerAction, InternalViewer};
 use crate::fs::FileEntry;
+use crate::fs::content_search::ContentSearchUpdate;
+use crate::fs::op_worker::OpKind;
 use crate::fs::search::SearchUpdate;
 use crate::open::{self, FileKind};
 use crate::preview::archive_worker::ArchiveResult;
@@ -22,7 +25,7 @@ use crate::viewer::{
     ArchiveViewerState, HexViewerState, ImageViewerState, PagerState, PdfViewerState, View,
 };
 
-use super::{Action, AppState};
+use super::{Action, AppState, PendingIntent};
 
 impl AppState {
     pub(super) fn push_view(&mut self, view: View) {
@@ -40,6 +43,11 @@ impl AppState {
         {
             worker.cancel_extraction();
         }
+        if matches!(self.views.last(), Some(View::ContentSearch(_)))
+            && let Some(worker) = &self.content_search_worker
+        {
+            worker.cancel();
+        }
         self.views.pop();
         self.needs_clear = true;
         if self.is_browsing() {
@@ -53,15 +61,43 @@ impl AppState {
         }
         let kind = result.kind;
         let mime = result.mime;
+        let pdf_page_count = if kind == FileKind::Pdf {
+            super::preview_pdf_page_count(&result.content)
+        } else {
+            None
+        };
         {
             let tab = self.tab_mut();
             tab.preview = result.content;
             tab.preview_kind = kind;
             tab.preview_mime = mime;
             tab.preview_scroll = 0;
+            if let Some(count) = pdf_page_count {
+                tab.preview_pdf_page_count = Some(count);
+            }
         }
         self.attach_preview_to_pager();
+        self.prefetch_neighbor_previews();
         true
+    }
+
+    fn prefetch_neighbor_previews(&self) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let tab = self.tab();
+        if tab.entries.len() < 2 {
+            return;
+        }
+        let selected = tab.selected.min(tab.entries.len() - 1);
+        let mut neighbors = Vec::with_capacity(2);
+        if selected + 1 < tab.entries.len() {
+            neighbors.push(tab.entries[selected + 1].clone());
+        }
+        if selected > 0 {
+            neighbors.push(tab.entries[selected - 1].clone());
+        }
+        worker.prefetch(&neighbors, self.preview_image_size());
     }
 
     /// Applies any worker message, ignoring stale results.
@@ -243,6 +279,10 @@ impl AppState {
             PreviewContent::Text { lines, truncated } => {
                 pager.set_content(lines, truncated);
             }
+            PreviewContent::Diff { lines, truncated } => {
+                let lines = lines.into_iter().map(ratatui::text::Line::raw).collect();
+                pager.set_content(lines, truncated);
+            }
             PreviewContent::Error(message) => pager.set_error(message),
             PreviewContent::Metadata(info) => {
                 pager.set_error(format!("{}: not displayable as text", info.kind));
@@ -283,8 +323,7 @@ impl AppState {
                 && crate::config::command_available(spec)
             {
                 let selected = self.marked_or_selected_paths();
-                let cwd = self.tab().cwd.clone();
-                return Action::RunCommand(spec.expand(&entry.path, &selected, &cwd));
+                return self.action_for_command(spec, entry.path.clone(), selected);
             }
         }
         match kind {
@@ -369,9 +408,7 @@ impl AppState {
             },
             HandlerAction::Command(spec) => {
                 let selected = self.marked_or_selected_paths();
-                let cwd = self.tab().cwd.clone();
-                let expanded = spec.expand(&entry.path, &selected, &cwd);
-                Action::RunCommand(expanded)
+                self.action_for_command(&spec, entry.path.clone(), selected)
             }
         }
     }
@@ -623,6 +660,10 @@ impl AppState {
             let preview = self.tab().preview.clone();
             match preview {
                 PreviewContent::Text { lines, truncated } => pager.set_content(lines, truncated),
+                PreviewContent::Diff { lines, truncated } => {
+                    let lines = lines.into_iter().map(ratatui::text::Line::raw).collect();
+                    pager.set_content(lines, truncated);
+                }
                 PreviewContent::Error(message) => pager.set_error(message),
                 PreviewContent::Metadata(info) => {
                     pager.set_error(format!("{}: not displayable as text", info.kind))
@@ -705,9 +746,53 @@ impl AppState {
             Some(View::ArchiveViewer(_)) => self.handle_archive_viewer_key(key),
             Some(View::PdfViewer(_)) => self.handle_pdf_viewer_key(key),
             Some(View::Search(_)) => self.handle_search_key(key),
+            Some(View::ContentSearch(_)) => self.handle_content_search_key(key),
+            Some(View::Trash(_)) => self.handle_trash_key(key),
             Some(View::Help(_)) => self.handle_help_key(key),
             _ => Action::Continue,
         }
+    }
+
+    fn handle_trash_key(&mut self, key: KeyEvent) -> Action {
+        enum Effect {
+            None,
+            Close,
+            Refresh,
+            Restore(crate::fs::trash::TrashMove),
+        }
+        let mut effect = Effect::None;
+        if let Some(View::Trash(state)) = self.views.last_mut() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => effect = Effect::Close,
+                KeyCode::Char('j') | KeyCode::Down => state.move_selection(1),
+                KeyCode::Char('k') | KeyCode::Up => state.move_selection(-1),
+                KeyCode::Char('g') | KeyCode::Home => state.select_first(),
+                KeyCode::Char('G') | KeyCode::End => state.select_last(),
+                KeyCode::PageDown => state.move_selection(10),
+                KeyCode::PageUp => state.move_selection(-10),
+                KeyCode::Char('r') => effect = Effect::Refresh,
+                KeyCode::Enter => {
+                    if let Some(entry) = state.selected_entry() {
+                        effect = Effect::Restore(entry.as_move());
+                    }
+                }
+                _ => {}
+            }
+        }
+        match effect {
+            Effect::Close => self.pop_view(),
+            Effect::Refresh => self.refresh_trash_view(),
+            Effect::Restore(record) => {
+                self.start_operation(
+                    OpKind::RestoreTrash {
+                        moves: vec![record],
+                    },
+                    PendingIntent::Normal,
+                );
+            }
+            Effect::None => {}
+        }
+        Action::Continue
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> Action {
@@ -798,6 +883,132 @@ impl AppState {
                 }
             }
         }
+        Action::Continue
+    }
+
+    fn handle_content_search_key(&mut self, key: KeyEvent) -> Action {
+        enum Effect {
+            None,
+            Close,
+            Open(PathBuf, usize),
+            ToggleMark(PathBuf),
+            MarkAll(Vec<PathBuf>),
+            InvertMarks(Vec<PathBuf>),
+            ClearMarks,
+        }
+        let mut effect = Effect::None;
+        {
+            let Some(View::ContentSearch(state)) = self.views.last_mut() else {
+                return Action::Continue;
+            };
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => effect = Effect::Close,
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('n') => {
+                    state.move_selection(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('N') => {
+                    state.move_selection(-1);
+                }
+                KeyCode::Char('g') | KeyCode::Home => state.select_first(),
+                KeyCode::Char('G') | KeyCode::End => state.select_last(),
+                KeyCode::PageDown => state.move_selection(10),
+                KeyCode::PageUp => state.move_selection(-10),
+                KeyCode::Enter => {
+                    if let Some(hit) = state.selected_result() {
+                        effect = Effect::Open(hit.path.clone(), hit.line);
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(hit) = state.selected_result() {
+                        effect = Effect::ToggleMark(hit.path.clone());
+                    }
+                }
+                KeyCode::Char('A') => {
+                    effect =
+                        Effect::MarkAll(state.results.iter().map(|hit| hit.path.clone()).collect());
+                }
+                KeyCode::Char('I') => {
+                    let mut seen = HashSet::new();
+                    let paths = state
+                        .results
+                        .iter()
+                        .filter(|hit| seen.insert(hit.path.clone()))
+                        .map(|hit| hit.path.clone())
+                        .collect();
+                    effect = Effect::InvertMarks(paths);
+                }
+                KeyCode::Char('C') => effect = Effect::ClearMarks,
+                _ => {}
+            }
+        }
+        match effect {
+            Effect::None => {}
+            Effect::Close => self.pop_view(),
+            Effect::Open(path, line) => return self.open_content_hit(path, line),
+            Effect::ToggleMark(path) => {
+                let tab = self.tab_mut();
+                tab.range = None;
+                if !tab.marks.remove(&path) {
+                    tab.marks.insert(path);
+                }
+            }
+            Effect::MarkAll(paths) => {
+                let tab = self.tab_mut();
+                tab.range = None;
+                tab.marks.extend(paths);
+            }
+            Effect::InvertMarks(paths) => {
+                let tab = self.tab_mut();
+                tab.range = None;
+                for path in paths {
+                    if !tab.marks.remove(&path) {
+                        tab.marks.insert(path);
+                    }
+                }
+            }
+            Effect::ClearMarks => {
+                let tab = self.tab_mut();
+                tab.range = None;
+                tab.marks.clear();
+            }
+        }
+        Action::Continue
+    }
+
+    fn open_content_hit(&mut self, path: PathBuf, line: usize) -> Action {
+        if self.editor.is_some() {
+            return Action::OpenEditorAt { path, line };
+        }
+        let content = crate::ui::viewer::content_area(Rect::new(
+            0,
+            0,
+            self.terminal_width,
+            self.terminal_height,
+        ));
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let mut pager = PagerState::new(path.clone(), name, content.height, content.width);
+        match crate::preview::text::read_limited_with(&path, self.preview_text_cap) {
+            Ok((bytes, truncated)) => match crate::preview::text::decode_text(&bytes, truncated) {
+                Some(decoded) => {
+                    let text = crate::preview::text::expand_tabs(
+                        &decoded.text,
+                        crate::preview::text::TAB_WIDTH,
+                    );
+                    let lines = text
+                        .lines()
+                        .map(|line| ratatui::text::Line::raw(line.to_string()))
+                        .collect();
+                    pager.set_content(lines, truncated);
+                }
+                None => pager.set_error("file is binary; cannot display as text".to_string()),
+            },
+            Err(err) => pager.set_error(err.to_string()),
+        }
+        pager.scroll_to_line(line);
+        self.push_view(View::Pager(pager));
         Action::Continue
     }
 
@@ -1203,6 +1414,37 @@ impl AppState {
             Effect::Render => self.request_pdf_render(),
         }
         Action::Continue
+    }
+
+    /// Applies a streaming content-search update if it belongs to an open
+    /// content-search panel (even when a viewer such as the pager is stacked
+    /// above it).
+    pub fn apply_content_search_update(&mut self, update: ContentSearchUpdate) -> bool {
+        let mut updated = false;
+        let mut is_top = false;
+        let last_index = self.views.len().saturating_sub(1);
+        for (index, view) in self.views.iter_mut().enumerate().rev() {
+            if let View::ContentSearch(state) = view
+                && update.generation == state.generation
+            {
+                state.results.extend(update.hits);
+                state.scanned_files = state.scanned_files.max(update.scanned_files);
+                state.scanned_bytes = state.scanned_bytes.max(update.scanned_bytes);
+                state.truncated |= update.truncated;
+                if update.done {
+                    state.done = true;
+                }
+                if let Some(error) = update.error {
+                    state.error = Some(error);
+                    state.done = true;
+                }
+                state.clamp_selection();
+                updated = true;
+                is_top = index == last_index;
+                break;
+            }
+        }
+        updated && is_top
     }
 
     /// Applies a streaming search update if it belongs to the open panel.

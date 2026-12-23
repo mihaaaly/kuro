@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use ratatui::layout::Size;
 use ratatui::text::Line;
 
+use crate::fs::content_search::ContentSearchHit;
 use crate::fs::search::SearchMatch;
+use crate::fs::trash::TrashListing;
 use crate::preview::PreviewContent;
 use crate::preview::archive::{ArchiveEntry, ArchiveListing};
 use crate::preview::hex::{HEX_BYTES_PER_ROW, HexPage, parse_hex_query};
@@ -28,6 +30,8 @@ pub enum View {
     ArchiveViewer(ArchiveViewerState),
     PdfViewer(PdfViewerState),
     Search(SearchPanelState),
+    ContentSearch(ContentSearchPanelState),
+    Trash(TrashViewState),
     Help(usize),
 }
 
@@ -77,6 +81,115 @@ impl SearchPanelState {
 
     pub fn select_last(&mut self) {
         self.selected = self.results.len().saturating_sub(1);
+    }
+}
+
+/// Streaming recursive content-search results panel.
+pub struct ContentSearchPanelState {
+    pub root: PathBuf,
+    pub query: String,
+    pub results: Vec<ContentSearchHit>,
+    pub selected: usize,
+    pub generation: u64,
+    pub done: bool,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub scanned_files: usize,
+    pub scanned_bytes: u64,
+}
+
+impl ContentSearchPanelState {
+    pub fn new(root: PathBuf, query: String, generation: u64) -> Self {
+        Self {
+            root,
+            query,
+            results: Vec::new(),
+            selected: 0,
+            generation,
+            done: false,
+            truncated: false,
+            error: None,
+            scanned_files: 0,
+            scanned_bytes: 0,
+        }
+    }
+
+    pub fn selected_result(&self) -> Option<&ContentSearchHit> {
+        self.results.get(self.selected)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.results.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let len = self.results.len() as isize;
+        let next = (self.selected as isize + delta).rem_euclid(len);
+        self.selected = next as usize;
+    }
+
+    pub fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn select_last(&mut self) {
+        self.selected = self.results.len().saturating_sub(1);
+    }
+
+    pub fn clamp_selection(&mut self) {
+        if self.results.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.results.len() - 1);
+        }
+    }
+}
+
+/// Fullscreen listing of desktop-trash entries.
+pub struct TrashViewState {
+    pub root: PathBuf,
+    pub entries: Vec<TrashListing>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl TrashViewState {
+    pub fn new(root: PathBuf, entries: Vec<TrashListing>) -> Self {
+        Self {
+            root,
+            entries,
+            selected: 0,
+            error: None,
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&TrashListing> {
+        self.entries.get(self.selected)
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let len = self.entries.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    pub fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn select_last(&mut self) {
+        self.selected = self.entries.len().saturating_sub(1);
+    }
+
+    pub fn clamp_selection(&mut self) {
+        if self.entries.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.entries.len() - 1);
+        }
     }
 }
 
@@ -1073,6 +1186,16 @@ impl PagerState {
             .saturating_sub(usize::from(self.viewport_height));
         self.scroll_y = self.scroll_y.min(max_y);
         self.scroll_x = self.scroll_x.min(self.max_scroll_x());
+    }
+
+    /// Scrolls so the 1-based `line` is near the top of the viewport.
+    pub fn scroll_to_line(&mut self, line: usize) {
+        let target = line.saturating_sub(1);
+        let max_y = self
+            .lines
+            .len()
+            .saturating_sub(usize::from(self.viewport_height));
+        self.scroll_y = target.min(max_y);
     }
 
     pub fn max_scroll_x(&self) -> u16 {

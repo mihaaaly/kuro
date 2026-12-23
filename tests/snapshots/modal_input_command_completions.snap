@@ -1,0 +1,24 @@
+┌Current: /project [1-5/5]─────────────────┐┌Preview 1-3/3─────────────────────┐
+│    alpha/                                ││alpha                             │
+│    beta/                                 ││beta                              │
+│    docs/                                 ││gamma                             │
+│>   notes.txt                             ││                                  │
+│    zeta.txt                              ││                                  │
+│                                          ││                                  │
+│ ┌Command───────────────────────────────────────────────────────────────────┐ │
+│ │cd <path> · tabnew [path] · mkdir <name> · touch <name>                   │ │
+│ │sort <key> [reverse] · filter <pattern> · theme <name>                    │ │
+│ │open <path> · select <path> · root · trash list · shell <cmd>             │ │
+│ │q · quit                                                                  │ │
+│ │:t█                                                                       │ │
+│ │Completions: tabnew  theme  touch  trash                                  │ │
+│ │Enter confirm · Tab complete · ↑/↓ history · Esc cancel · Ctrl+U clear    │ │
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+│                                          ││                                  │
+└──────────────────────────────────────────┘└──────────────────────────────────┘
+/project │ file rw-r--r-- 17 B │ sort:name asc dirs-first │ 4/5

@@ -23,15 +23,17 @@ Environment at recording time:
 
 | Check | Measured | Threshold |
 |-------|----------|-----------|
-| 100k-entry directory scan (direct) | ~87–104 ms | 5,000 ms (release), 30,000 ms (debug) |
-| 100k-entry directory worker roundtrip | ~87–91 ms | 5,000 ms (release) |
+| 100k-entry directory scan (direct) | ~82–85 ms | 5,000 ms (release), 30,000 ms (debug) |
+| 100k-entry directory worker roundtrip | ~84–85 ms | 5,000 ms (release) |
+| 100k-entry list render (virtualized, 120×30) | ~0.06 ms/frame (3 ms for 60 frames) | 1,500 ms |
 | 500 rapid preview requests + cancel + shutdown | < 1 ms, queue bounded (≤ 8) | 2,000 ms |
 | 1080p PNG decode | ~13 ms | 3,000 ms |
-| 1080p halfblocks preview encode (80×24) | ~22–25 ms | 3,000 ms |
-| 64 KB Rust syntax highlight (warm) | ~106–109 ms (cold ~130–146 ms) | 2,000 ms |
-| Test-process RSS bound check | ~5.3 MiB | 512 MiB |
-| Real binary idle CPU (2 s window after 1.5 s warmup) | 0 ticks → 0.00% | ≤ 2.00% average |
-| Real binary RSS (120×30, 20-file dir, halfblocks) | ~7.4 MiB | 256 MiB |
+| 1080p halfblocks preview encode (80×24) | ~18–22 ms | 3,000 ms |
+| 64 KB Rust syntax highlight (warm, cached window) | < 1 ms (cold ~33–34 ms) | 30 ms |
+| Content search walk (100 files × 60 lines, built-in, 10 hits) | ~1 ms | 3,000 ms (release), 20,000 ms (debug) |
+| Test-process RSS bound check | ~5.5–6.2 MiB | 512 MiB |
+| Real binary idle CPU (2 s window after 1.5 s warmup) | 1–2 ticks → 0.5–1.00% | ≤ 2.00% average |
+| Real binary RSS (120×30, 20-file dir, halfblocks) | ~9.5 MiB | 256 MiB |
 
 Numbers vary with filesystem (the benchmark directory is created under
 `$TMPDIR`, typically tmpfs here), CPU frequency scaling, and toolchain version.

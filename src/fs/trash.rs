@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,151 @@ pub struct TrashMove {
     pub original: PathBuf,
     pub trashed: PathBuf,
     pub info: PathBuf,
+}
+
+/// One valid entry discovered in a trash root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashListing {
+    pub original: PathBuf,
+    pub trashed: PathBuf,
+    pub info: PathBuf,
+    pub deletion_date: String,
+}
+
+impl TrashListing {
+    pub fn as_move(&self) -> TrashMove {
+        TrashMove {
+            original: self.original.clone(),
+            trashed: self.trashed.clone(),
+            info: self.info.clone(),
+        }
+    }
+}
+
+pub const MAX_TRASH_LISTINGS: usize = 5000;
+const MAX_TRASH_INFO_BYTES: u64 = 64 * 1024;
+
+/// Lists valid entries in a trash root, skipping malformed metadata and
+/// entries whose payload is missing. Newest deletion dates sort first.
+pub fn list_trash(trash_root: &Path) -> io::Result<Vec<TrashListing>> {
+    let info_dir = trash_root.join("info");
+    let files_dir = trash_root.join("files");
+    let entries = match fs::read_dir(&info_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut listings = Vec::new();
+    for entry in entries.flatten() {
+        if listings.len() >= MAX_TRASH_LISTINGS {
+            break;
+        }
+        let info = entry.path();
+        let Some(name) = info.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(payload_name) = name.strip_suffix(".trashinfo") else {
+            continue;
+        };
+        if payload_name.is_empty() {
+            continue;
+        }
+        let metadata = match fs::symlink_metadata(&info) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => continue,
+        };
+        if metadata.len() > MAX_TRASH_INFO_BYTES {
+            continue;
+        }
+        let text = match fs::read_to_string(&info) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let Some((original, deletion_date)) = parse_trash_info(&text) else {
+            continue;
+        };
+        if !original.is_absolute() {
+            continue;
+        }
+        let trashed = files_dir.join(payload_name);
+        if fs::symlink_metadata(&trashed).is_err() {
+            continue;
+        }
+        listings.push(TrashListing {
+            original: lexical_normalize(&original),
+            trashed,
+            info,
+            deletion_date,
+        });
+    }
+    listings.sort_by(|a, b| {
+        b.deletion_date
+            .cmp(&a.deletion_date)
+            .then_with(|| a.original.cmp(&b.original))
+    });
+    Ok(listings)
+}
+
+fn parse_trash_info(text: &str) -> Option<(PathBuf, String)> {
+    let mut in_group = false;
+    let mut original = None;
+    let mut deletion_date = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[Trash Info]" {
+            in_group = true;
+            continue;
+        }
+        if !in_group {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("Path=") {
+            original = Some(PathBuf::from(OsString::from_vec(percent_decode(value)?)));
+        } else if let Some(value) = line.strip_prefix("DeletionDate=") {
+            deletion_date = value.to_string();
+        }
+    }
+    if !in_group {
+        return None;
+    }
+    let original = original?;
+    Some((original, deletion_date))
+}
+
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = percent_nibble(bytes[index + 1])?;
+            let lo = percent_nibble(bytes[index + 2])?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    if out.contains(&0) {
+        return None;
+    }
+    Some(out)
+}
+
+fn percent_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Resolves the desktop trash root, honoring `KURO_TRASH_DIR` for tests and
@@ -328,6 +474,44 @@ mod tests {
         let record = move_to_trash_in(&dir, &trash_root).unwrap();
         assert!(!dir.exists());
         assert!(record.trashed.join("nested/child.txt").exists());
+    }
+
+    #[test]
+    fn lists_trash_entries_and_skips_malformed_or_missing_payloads() {
+        let tmp = TempDir::new().unwrap();
+        let trash_root = tmp.path().join("Trash");
+        let a = tmp.path().join("alpha file.txt");
+        let b = tmp.path().join("beta.txt");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        let first = move_to_trash_in(&a, &trash_root).unwrap();
+        let second = move_to_trash_in(&b, &trash_root).unwrap();
+        fs::create_dir_all(trash_root.join("info")).unwrap();
+        fs::write(
+            trash_root.join("info/bad.trashinfo"),
+            b"[Trash Info]\nPath=%2Ftmp%2Fbad\nDeletionDate=2024-01-01T00:00:00\n",
+        )
+        .unwrap();
+        fs::write(
+            trash_root.join("info/garbage.trashinfo"),
+            b"not a trash info file",
+        )
+        .unwrap();
+        let mut listings = list_trash(&trash_root).unwrap();
+        listings.sort_by(|x, y| x.original.cmp(&y.original));
+        assert_eq!(listings.len(), 2);
+        assert_eq!(listings[0].original, a);
+        assert_eq!(listings[0].trashed, first.trashed);
+        assert_eq!(listings[0].as_move().info, first.info);
+        assert_eq!(listings[1].original, b);
+        assert_eq!(listings[1].trashed, second.trashed);
+        assert!(!listings[0].deletion_date.is_empty());
+    }
+
+    #[test]
+    fn list_trash_missing_root_is_empty() {
+        let tmp = TempDir::new().unwrap();
+        assert!(list_trash(&tmp.path().join("missing")).unwrap().is_empty());
     }
 
     #[test]

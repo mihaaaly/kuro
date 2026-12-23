@@ -4,6 +4,48 @@ All notable changes to `kuro` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 semantic versioning.
 
+## [0.2.0] - 2026-12-23
+
+### Added
+
+- Command mode (`:`) with a no-dependency parser, Tab completion, in-memory history,
+  and commands for `:cd`/`:path`, `:tabnew`, `:mkdir`, `:touch`, `:sort`, `:filter`,
+  `:theme`, `:open`, `:select`, `:root`, `:trash list`, `:shell`, and `:q`/`:quit`.
+- Git awareness: optional status badges in listings, project-root jump (`Alt+r` /
+  `:root`), diff preview toggle (`Alt+g`), and `{paths}`/`{paths0}` command placeholders.
+- Recursive content search on `g` with built-in and optional `ripgrep` engines, regex
+  and bounded scan settings under `[search]`, results view, marks, and opening hits at
+  line in `$EDITOR` or the pager; filename search remains on `f`.
+- Trash view (`:trash list`) for browsing trashed entries and restoring them with
+  skip/rename/overwrite conflict handling; bounded local-state journal persistence
+  (`[history] persist_journal`) so undo survives restarts.
+- Session persistence to `$XDG_STATE_HOME/kuro/session.toml` (tabs, per-tab selection
+  and back/forward history, sort, theme override, command history), restored with
+  `--restore` or `[session] restore = true`; clipboard and marks are never saved.
+- Config schema `version = 2` with documented migration from v1 and complete v2
+  `--write-config` output; filesystem watcher burst debounce and persisted-journal
+  validation.
+- Preview and performance polish: syntax highlighting limited to a 256-line window
+  with a bounded LRU cache (64 KB Rust warm highlight < 1 ms), low-priority neighbor
+  preview prefetch with stale-generation cancellation, 100k-entry list render
+  virtualization check, PDF preview-pane page stepping (`PageDown`/`PageUp`), and
+  bounded cached `pdftotext` fallback output.
+
+### Changed
+
+- `first` moved from `g` to `Home` so `g` opens content search; added
+  `preview_page_next`/`preview_page_previous` actions.
+- Preview, git, search, and operation workers gained bounded caches, debounce, and
+  generation cancellation paths; documentation, man page, benchmarks, and tests were
+  updated for the new surface.
+
+### Fixed
+
+- Journal restoration now validates current paths safely and avoids resurrecting
+  stale entries without conflict checks.
+- Watcher debounce coalesces bursts of filesystem events so agent workloads do not
+  repeatedly re-queue previews; read-access events remain ignored.
+
 ## [0.1.0] - 2026-12-22
 
 First complete terminal-native release.

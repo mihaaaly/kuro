@@ -28,9 +28,11 @@ keyboard or breaking focus is one keystroke away.
 
 Most terminal file managers delegate previews and opening to scripts and external tools,
 or keep to basic two-pane browsing. kuro bundles asynchronous previews, in-terminal
-viewers, and undoable file operations with conflict prompts into one fast Rust binary with
-no runtime or plugin dependencies. Everything stays in the terminal, previews are
-resource-bounded, and one TOML file configures the whole app.
+viewers, undoable file operations with conflict prompts, command mode, repository-aware
+git status/diff previews, recursive content search, trash restoration, and opt-in session
+restore into one fast Rust binary with no runtime or plugin dependencies. Everything
+stays in the terminal, previews are resource-bounded, and one TOML file configures the
+whole app.
 
 If you want ranger/lf's scripting ecosystems, nnn's tiny C footprint, yazi's Lua plugins,
 or mc's classic two-pane workflow, those remain great choices. kuro is for when you want
@@ -45,10 +47,19 @@ the essentials built in and fast by default.
 - **Built-in viewers** — fullscreen image viewer, read-only pager, seeked hex viewer,
   archive browser with safe extraction, and PDF viewer via poppler.
 - **Complete file management** — copy, move, rename, duplicate, touch, trash/permanent
-  delete, batch rename, chmod, symlinks, conflict prompts, progress with cancel, and
-  undo/redo.
-- **Navigation tools** — tabs, history, incremental filtering, recursive search, marks
-  and batch operations, sortable lists, and optional mouse support.
+  delete, batch rename, chmod, symlinks, conflict prompts, progress with cancel,
+  undo/redo, trash view with conflict-aware restore, and optional persisted undo journal.
+- **Navigation tools** — tabs, history, opt-in session restore (`--restore`), incremental
+  filtering, recursive filename search, built-in content search (plain text or `re:`
+  regex, optional `ripgrep` engine), marks and batch operations, sortable lists, command
+  mode (`:cd`, `:tabnew`, `:sort`, `:filter`, `:theme`, `:trash list`, `:shell`), and
+  optional mouse support.
+- **Repository awareness** — optional git status badges (`M`/`A`/`?`/`!`), project-root
+  jumps (`:root` / `Alt+r`), compact diff previews for modified files, and `{paths}` /
+  `{paths0}` placeholders for handing marked files to agent commands.
+- **Fast, polished previews** — 256-line syntax-highlighting window with a bounded LRU
+  cache, low-priority neighbor prefetch with stale-generation cancellation, PDF
+  preview-pane page stepping, and cached bounded `pdftotext` fallback output.
 - **Terminal-only by design** — text opens in `$EDITOR` or the internal pager; external
   commands run only when explicitly configured through the TUI suspend/restore lifecycle.
 - **Configurable** — TOML config, themes, remappable keybindings, handler rules, custom
@@ -76,7 +87,7 @@ with `cargo`. Pass `--dir <DIR>` or `--version <TAG>` after `sh -s --`, for exam
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh \
-  | sh -s -- --dir ~/.local/bin --version v0.1.0
+  | sh -s -- --dir ~/.local/bin --version v0.2.0
 ```
 
 ### Build from source
@@ -126,6 +137,7 @@ kuro ~/projects src               # open multiple paths as tabs
 kuro --select src/main.rs .       # preselect an entry
 kuro --print-selection            # print the final selected path on exit
 kuro --write-config               # write a documented config file
+kuro --restore                    # restore saved tabs/history/sort/theme
 ```
 
 ### CLI
@@ -139,6 +151,7 @@ kuro [OPTIONS] [PATH ...]
   --print-selection     Print the final selected path on exit (if any)
   --config <PATH>       Use an alternate config file
   --write-config        Write the default config and exit
+  --restore             Restore the saved session (tabs, history, sort, theme, commands)
   -h, --help            Print help
   -V, --version         Print version
 ```
@@ -152,18 +165,20 @@ keymap and viewer controls.
 | Keys | Action |
 |------|--------|
 | `j` / `k` or arrows | Move selection; `h` / `l` go to parent / enter |
-| `g` / `G`, `.` | First / last entry; toggle hidden files |
+| `Home` / `G`, `.` | First / last entry; toggle hidden files |
 | `a`, `r`, `c`, `T` | New entry, rename, duplicate, touch |
 | `y` / `d` / `p` | Copy / cut / paste (works with marks) |
 | `D` / `Alt+d` | Move to trash / permanent delete |
 | `u` / `U` | Undo / redo operation journal |
 | `Space`, `V`, `A`, `I`, `C` | Marks, range select, mark all, invert, clear |
 | `B`, `P`, `L` | Batch rename, permissions, create symlink |
-| `/`, `n` / `N`, `f` | Filter directory, next/previous match, recursive search |
+| `/`, `n` / `N`, `f`, `g` | Filter directory, next/previous match, recursive filename search, recursive content search |
 | `s` / `S` / `o` | Cycle sort key, reverse sort, directories-first |
 | `t` / `w` / `Tab` | New tab, close tab, cycle tabs |
 | `[` / `]` | Back / forward navigation history |
-| `:`, `~` | Command mode (`:cd`, `:path`), jump home |
+| `:`, `~`, `Alt+r` | Command mode (`:cd`, `:tabnew`, `:sort`, `:theme`, `:trash list`, `:shell`, ...), jump home, jump to project root |
+| `Alt+g` | Toggle git diff preview (requires `[git] diff_preview = true`) |
+| `Enter` (content search) | Open the hit at its line in `$EDITOR` or the pager |
 | `x`, `?` | Hex viewer, help overlay |
 | `q` / `Ctrl+C` | Quit |
 
@@ -199,7 +214,7 @@ kuro --write-config
 Example:
 
 ```toml
-version = 1
+version = 2
 hidden_files = false
 mouse = false
 
@@ -211,6 +226,9 @@ dirs_first = true
 [preview]
 text_max_bytes = 65536
 cache_entries = 32
+
+[session]
+restore = false     # restore saved session on startup (or pass --restore)
 
 [theme]
 name = "default"    # default | light | high-contrast | solarized
@@ -249,6 +267,7 @@ checks; and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for performance and resourc
 - [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md) — complete default keymap and remapping
 - [docs/CONFIG.md](docs/CONFIG.md) — configuration reference and examples
 - [docs/PACKAGING.md](docs/PACKAGING.md) — install layouts and release notes
+- [docs/ROADMAP.md](docs/ROADMAP.md) — v0.2.0 development plan
 - [man/kuro.1](man/kuro.1) — manual page
 - [CHANGELOG.md](CHANGELOG.md) — release history
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution guidelines

@@ -1,7 +1,7 @@
 //! Directory list pane widget with marks, filter highlighting, truncation
 //! and explicit scroll indicators.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use ratatui::Frame;
@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::fs::FileEntry;
+use crate::fs::git::GitStatus;
 use crate::ui::theme::Theme;
 
 /// Extra decorations rendered alongside a listing.
@@ -18,6 +19,7 @@ pub struct ListDecor<'a> {
     pub selected: Option<usize>,
     pub marks: &'a HashSet<PathBuf>,
     pub filter: Option<&'a str>,
+    pub statuses: &'a HashMap<PathBuf, GitStatus>,
     pub empty_text: &'a str,
 }
 
@@ -141,6 +143,7 @@ pub fn render(
     }
 
     let text_width = width.saturating_sub(4);
+    let show_badges = !decor.statuses.is_empty();
     let items: Vec<ListItem> = entries[offset..end]
         .iter()
         .map(|entry| {
@@ -156,7 +159,26 @@ pub fn render(
                 if marked { "● " } else { "  " }.to_string(),
                 Style::default().fg(theme.mark).add_modifier(Modifier::BOLD),
             )];
-            let name = truncate_with_ellipsis(&entry.name, text_width.saturating_sub(1));
+            if show_badges {
+                let (badge, color) = match decor.statuses.get(&entry.path) {
+                    Some(status) => (
+                        status.symbol(),
+                        match status {
+                            GitStatus::Modified => theme.warning,
+                            GitStatus::Added => theme.success,
+                            GitStatus::Untracked => theme.accent,
+                            GitStatus::Conflicted => theme.error,
+                        },
+                    ),
+                    None => (' ', theme.muted),
+                };
+                spans.push(Span::styled(
+                    format!("{badge} "),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+            }
+            let name_width = text_width.saturating_sub(1 + if show_badges { 2 } else { 0 });
+            let name = truncate_with_ellipsis(&entry.name, name_width);
             spans.extend(highlight_name(
                 &name,
                 decor.filter,

@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
-use crate::config::{Config, default_config_text};
+use crate::config::{CommandSpec, Config, default_config_text};
 use crate::fs::{FileEntry, SortConfig, SortKey, lexical_normalize, matches_filter};
 use crate::preview::archive::list_archive;
 use crate::preview::image::{decode_image_bytes, probe_image_metadata};
@@ -161,6 +161,79 @@ proptest! {
                 normalized
             );
         }
+    }
+
+    #[test]
+    fn paths_placeholder_shell_quotes_each_marked_path(
+        paths in prop::collection::vec(
+            "[A-Za-z0-9 _'\"$`{}();.\n-]{1,24}",
+            1..8,
+        ),
+    ) {
+        let marked: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let entry = PathBuf::from(&paths[0]);
+        let cwd = Path::new("/tmp");
+        let quoted = marked
+            .iter()
+            .map(|path| {
+                format!(
+                    "'{}'",
+                    path.to_string_lossy().replace('\'', "'\\''")
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected_shell = format!("tool {}", quoted.join("\n"));
+        let expanded = CommandSpec::Shell("tool {paths}".to_string())
+            .expand(&entry, &marked, cwd);
+        prop_assert_eq!(expanded, CommandSpec::Shell(expected_shell));
+
+        let expected_argv = PathBuf::from(paths.join("\n"));
+        let expanded = CommandSpec::Argv(vec!["tool".to_string(), "{paths}".to_string()])
+            .expand(&entry, &marked, cwd);
+        prop_assert_eq!(
+            expanded,
+            CommandSpec::Argv(vec![
+                "tool".to_string(),
+                expected_argv.to_string_lossy().into_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn placeholder_values_are_never_reexpanded(
+        parts in prop::collection::vec(
+            prop_oneof![
+                Just("{path}"),
+                Just("{dir}"),
+                Just("{name}"),
+                Just("{selected}"),
+                Just("{paths}"),
+                Just("{paths0}"),
+                Just("quote'"),
+                Just("space "),
+                Just("$HOME"),
+                Just("plain"),
+            ],
+            1..8,
+        ),
+    ) {
+        let name = parts.join("");
+        let entry = PathBuf::from("/tmp").join(&name);
+        let selected = vec![entry.clone(), PathBuf::from("/tmp").join("{paths}")];
+        let cwd = Path::new("/tmp");
+        let quoted = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let entry_text = entry.to_string_lossy();
+        let expected = format!(
+            "{} {} {}\n{} {}",
+            quoted(&entry_text),
+            quoted(&name),
+            quoted(&selected[0].to_string_lossy()),
+            quoted(&selected[1].to_string_lossy()),
+            quoted("/tmp"),
+        );
+        let expanded = CommandSpec::Shell("{path} {name} {paths} {dir}".to_string())
+            .expand(&entry, &selected, cwd);
+        prop_assert_eq!(expanded, CommandSpec::Shell(expected));
     }
 
     #[test]

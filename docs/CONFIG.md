@@ -15,12 +15,14 @@ a missing file given explicitly with `--config`), kuro starts with defaults and 
 readable `config: …` error in the status bar. Unknown fields are rejected so typos are
 caught.
 
-The current schema is `version = 1`.
+The current schema is `version = 2`. Version 1 configuration files remain accepted:
+keys introduced in version 2 (`[git]`, `[search]`, `[history]`, and `[session]`) fall back to
+their defaults, and `kuro --write-config` generates a version 2 template.
 
 ## Complete example
 
 ```toml
-version = 1
+version = 2
 hidden_files = false
 follow_symlinks = true
 mouse = false                 # omit to fall back to KURO_MOUSE=1
@@ -44,6 +46,23 @@ pdf_cache_pages = 4           # 1-32
 
 [delete]
 use_trash = true              # false makes the default delete key permanent
+
+[git]
+show_status = false           # git status badges next to entries
+# diff_preview = false        # allow Alt+g to toggle a diff preview
+
+[search]
+engine = "builtin"            # builtin | ripgrep
+regex = false                 # treat queries as regex (or prefix with re:)
+max_hits = 1000
+max_file_bytes = 1048576
+max_files = 20000
+
+[history]
+persist_journal = false       # persist undo journal across runs
+
+[session]
+restore = false               # restore tabs/history/sort/theme/commands on startup
 
 [theme]
 name = "default"              # default/dark | light | high-contrast | solarized
@@ -89,7 +108,7 @@ command = ["mpv", "--vo=tct", "{path}"]
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `version` | integer | `1` | Config schema version; must be `1`. |
+| `version` | integer | `2` | Config schema version; `1` and `2` are accepted (missing v2 keys use defaults). |
 | `hidden_files` | bool | `false` | Show dotfiles on startup. Toggle at runtime with `.`. |
 | `follow_symlinks` | bool | `true` | Follow symlinked directories while navigating; cycles are still guarded. |
 | `mouse` | bool or omitted | unset | Enable mouse capture at startup. When omitted, `KURO_MOUSE=1`/`true`/`yes`/`on` enables it. |
@@ -105,6 +124,50 @@ command = ["mpv", "--vo=tct", "{path}"]
 | `preview.image_cache_entries` | integer | `8` | Decoded image/GIF cache capacity, `1`–`64`. |
 | `preview.pdf_cache_pages` | integer | `4` | Rendered PDF page cache capacity, `1`–`32`. |
 | `delete.use_trash` | bool | `true` | `false` makes the default delete action ask for permanent deletion. `Alt+d` is always permanent. |
+| `git.show_status` | bool | `false` | Show compact git status badges (`M`, `A`, `?`, `!`) next to entries. Refreshed only on directory loads and filesystem events; ignored entries are omitted and non-repositories are a no-op. |
+| `git.diff_preview` | bool | `false` | Enable diff preview for files modified in git. Toggle it at runtime with `toggle_diff` (default `Alt+g`). |
+| `search.engine` | string | `"builtin"` | Content-search backend: `builtin` (default) or `ripgrep` (`rg` on `PATH`); falls back to builtin when `rg` is unavailable. |
+| `search.regex` | bool | `false` | Treat content-search queries as regular expressions by default. Queries prefixed with `re:` always use regex. |
+| `search.max_hits` | integer | `1000` | Maximum hits returned by one content search (`1`–`100000`). |
+| `search.max_file_bytes` | integer | `1048576` | Maximum bytes read from a single file during content search (`1`–`67108864`). |
+| `search.max_files` | integer | `20000` | Maximum files inspected by one content search (`1`–`1000000`). |
+| `history.persist_journal` | bool | `false` | Persist the undo journal to `$XDG_STATE_HOME/kuro/journal` (fallback `~/.local/state/kuro/journal`). The file is bounded by operation count/entries/size, validated on load, and replayed through normal conflict checks. |
+| `session.restore` | bool | `false` | Restore tabs, selection, sort, navigation history, theme override, and command history from the saved session on startup. Equivalent to `--restore`. |
+
+## Content search
+
+Pressing `g` (action `content_search`) prompts for a recursive content search starting
+in the current directory. Matching is case-insensitive plain text by default; prefix
+the query with `re:` or set `search.regex = true` to use a regular expression. The
+built-in walker skips `.git`, honors the tab's hidden-file toggle, skips symlinks and
+binary files, and applies `max_hits`, `max_file_bytes`, and `max_files` bounds while
+streaming progress updates. Setting `search.engine = "ripgrep"` runs `rg` when it is
+available on `PATH` using the same result model and falls back to the built-in walker
+otherwise. Results open at the matched line with `Enter`; `Space` marks hit files for
+batch operations.
+
+## Trash view
+
+Run `:trash list` to open the trash view. It lists valid freedesktop trash entries,
+newest deletion date first, with their original paths. `Enter` restores the selected
+entry; when the original path exists again, the normal conflict modal offers skip,
+rename to a unique restored name, or overwrite. `r` refreshes the listing and `Esc`/`q`
+closes the view. The state directory honors `XDG_STATE_HOME` (falling back to
+`~/.local/state`), and `KURO_TRASH_DIR` overrides the trash root.
+
+## Session persistence
+
+On a normal exit kuro saves a bounded session snapshot to
+`$XDG_STATE_HOME/kuro/session.toml` (falling back to
+`~/.local/state/kuro/session.toml`). It records each tab's directory, selected
+entry, navigation back/forward history, the active tab, sort configuration, any
+runtime theme override, and command history. Marked sets, the clipboard, filters,
+and open viewers are never persisted.
+
+Restore the snapshot on the next launch with `kuro --restore` or by setting
+`[session] restore = true`. Tabs whose directories no longer exist are skipped,
+and malformed or oversize session files are rejected safely while kuro starts
+normally (the error is shown in the status bar).
 
 ## Themes
 
@@ -156,10 +219,11 @@ Built-in action names are:
 `history_forward`, `first`, `last`, `toggle_hidden`, `new_entry`, `rename`, `copy`,
 `copy_names`, `cut`, `paste`, `duplicate`, `trash`, `delete_permanent`, `undo`,
 `redo`, `batch_rename`, `permissions`, `symlink`, `touch`, `copy_path`, `filter`,
-`next_match`, `previous_match`, `search`, `hex_view`, `help`, `command`, `jump_home`,
-`new_tab`, `close_tab`, `next_tab`, `previous_tab`, `sort_key`, `sort_reverse`,
+`next_match`, `previous_match`, `search`, `content_search`, `hex_view`, `help`, `command`, `jump_home`,
+`jump_root`, `toggle_diff`, `new_tab`, `close_tab`, `next_tab`, `previous_tab`, `sort_key`, `sort_reverse`,
 `sort_dirs_first`, `toggle_mark`, `range_select`, `mark_all`, `invert_marks`,
-`clear_marks`, `toggle_mouse`, `preview_scroll_down`, `preview_scroll_up`.
+`clear_marks`, `toggle_mouse`, `preview_scroll_down`, `preview_scroll_up`,
+`preview_page_next`, `preview_page_previous`.
 
 Validation rejects unknown action names, empty key lists, and any chord bound to two
 different actions (`keybinding conflict: …`). The `?` overlay renders the active
@@ -202,9 +266,11 @@ Placeholders available in `handler`, `action`, `previewer`, and `external.*` com
 | `{dir}` | Parent directory of `{path}` (or the current directory fallback). |
 | `{name}` | File name of `{path}`. |
 | `{selected}` | Newline-joined marked paths (or the selected path if no marks). In shell templates, each path is shell-quoted and space-joined. |
+| `{paths}` | Marked paths (or the selected path if no marks), newline-separated. In shell templates, each item is shell-quoted before joining. |
+| `{paths0}` | Path to a private temporary file (`0600`, removed after the command exits) containing the marked paths (or the selected path if no marks) terminated by NUL bytes (`\0`), for tools such as `xargs -0 -a {paths0}`, `xargs -0 < {paths0}`, or `du --files0-from={paths0}`. Shell templates shell-quote the temporary file path. |
 
 Expansion is single-pass: values inserted for a placeholder are never re-expanded,
-even if a file name contains `{dir}` or `{selected}`.
+even if a file name contains `{dir}`, `{paths}`, or `{selected}`.
 
 GUI openers are rejected at validation time, including `xdg-open`, `open`, `gio
 open`/`launch`, desktop file managers, browsers, image viewers, and media players.

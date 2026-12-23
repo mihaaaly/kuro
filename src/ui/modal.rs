@@ -25,6 +25,8 @@ pub enum InputPurpose {
     Command,
     /// Recursive filename search query.
     SearchQuery,
+    /// Recursive file content search query.
+    ContentSearchQuery,
 }
 
 /// Which field of the two-field symlink modal is active.
@@ -81,7 +83,7 @@ pub enum ModalState {
 }
 
 /// Renders the active modal centered over the main UI.
-pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme) {
+pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme, completions: &[String]) {
     let area = frame.area();
     let (title, lines) = match modal {
         ModalState::Input { purpose, value } => match purpose {
@@ -117,22 +119,42 @@ pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme) {
                     ),
                 ],
             ),
-            InputPurpose::Command => (
-                "Command",
-                vec![
-                    Line::raw("cd <path> · path <path>"),
+            InputPurpose::Command => {
+                let mut lines = vec![
+                    Line::raw("cd <path> · tabnew [path] · mkdir <name> · touch <name>"),
+                    Line::raw("sort <key> [reverse] · filter <pattern> · theme <name>"),
+                    Line::raw("open <path> · select <path> · root · trash list · shell <cmd>"),
+                    Line::raw("q · quit"),
                     Line::styled(
                         format!(":{value}\u{2588}"),
                         Style::default()
                             .fg(theme.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Line::styled(
-                        "Enter confirm · Esc cancel · Ctrl+U clear",
+                ];
+                if !completions.is_empty() {
+                    let shown = completions
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("  ");
+                    let suffix = if completions.len() > 5 {
+                        format!("  … +{}", completions.len() - 5)
+                    } else {
+                        String::new()
+                    };
+                    lines.push(Line::styled(
+                        format!("Completions: {shown}{suffix}"),
                         Style::default().fg(theme.muted),
-                    ),
-                ],
-            ),
+                    ));
+                }
+                lines.push(Line::styled(
+                    "Enter confirm · Tab complete · ↑/↓ history · Esc cancel · Ctrl+U clear",
+                    Style::default().fg(theme.muted),
+                ));
+                ("Command", lines)
+            }
             InputPurpose::SearchQuery => (
                 "Recursive search",
                 vec![
@@ -145,6 +167,22 @@ pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme) {
                     ),
                     Line::styled(
                         "Enter search · Esc cancel",
+                        Style::default().fg(theme.muted),
+                    ),
+                ],
+            ),
+            InputPurpose::ContentSearchQuery => (
+                "Content search",
+                vec![
+                    Line::raw("Text to find (prefix re: for regex):"),
+                    Line::styled(
+                        format!("{value}\u{2588}"),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::styled(
+                        "Enter search · Esc cancel · Ctrl+U clear",
                         Style::default().fg(theme.muted),
                     ),
                 ],

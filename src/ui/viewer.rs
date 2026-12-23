@@ -1,5 +1,8 @@
 //! Fullscreen image viewer and read-only text pager rendering.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,8 +19,8 @@ use crate::preview::image::ZoomMode;
 use crate::ui::theme::Theme;
 use crate::ui::{help, list, preview};
 use crate::viewer::{
-    ArchiveViewerState, HexViewerState, ImageViewerState, PagerState, PdfViewerState,
-    SearchPanelState, View,
+    ArchiveViewerState, ContentSearchPanelState, HexViewerState, ImageViewerState, PagerState,
+    PdfViewerState, SearchPanelState, TrashViewState, View,
 };
 
 /// Cell area available for a fullscreen view's content (everything except
@@ -37,6 +40,11 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
     } else {
         None
     };
+    let content_search_marks = if matches!(app.views.last(), Some(View::ContentSearch(_))) {
+        app.tab().marks.clone()
+    } else {
+        HashSet::new()
+    };
     let Some(view) = app.views.last_mut() else {
         return;
     };
@@ -48,6 +56,10 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
         View::ArchiveViewer(state) => render_archive_viewer(frame, state, area, theme),
         View::PdfViewer(state) => render_pdf_viewer(frame, state, area, theme),
         View::Search(state) => render_search_panel(frame, state, area, theme),
+        View::ContentSearch(state) => {
+            render_content_search_panel(frame, state, area, theme, &content_search_marks)
+        }
+        View::Trash(state) => render_trash_view(frame, state, area, theme),
         View::Help(scroll) => help::render(
             frame,
             area,
@@ -56,6 +68,83 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
             theme,
         ),
     }
+}
+
+fn render_trash_view(frame: &mut Frame, state: &mut TrashViewState, area: Rect, theme: Theme) {
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let mut header_spans = vec![
+        Span::styled(" Trash ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(format!(
+            "{} item(s) in {} ",
+            state.entries.len(),
+            state.root.display()
+        )),
+    ];
+    if let Some(error) = &state.error {
+        header_spans.push(Span::styled(
+            format!("{error} "),
+            Style::default().fg(theme.error),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), header);
+
+    let height = usize::from(body.height);
+    let offset = list::visible_offset(state.entries.len(), Some(state.selected), height);
+    let end = (offset + height).min(state.entries.len());
+    let lines: Vec<Line<'static>> = state.entries[offset..end]
+        .iter()
+        .enumerate()
+        .map(|(row, entry)| {
+            let index = offset + row;
+            let marker = if index == state.selected { "> " } else { "  " };
+            let style = if index == state.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(marker.to_string(), style),
+                Span::styled(entry.original.display().to_string(), style),
+                Span::styled(
+                    format!("  {}", entry.deletion_date),
+                    Style::default().fg(theme.muted),
+                ),
+            ])
+        })
+        .collect();
+    if lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "(trash is empty)",
+                Style::default().fg(theme.muted),
+            )),
+            body,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    }
+
+    let position = if state.entries.is_empty() {
+        0
+    } else {
+        state.selected + 1
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(format!(" {position}/{} · ", state.entries.len())),
+            Span::styled(
+                "j/k select · Enter restore · r refresh · Esc/q close",
+                Style::default().fg(theme.muted),
+            ),
+        ])),
+        status,
+    );
 }
 
 fn render_image_viewer(frame: &mut Frame, state: &mut ImageViewerState, area: Rect, theme: Theme) {
@@ -311,6 +400,180 @@ fn render_pager(frame: &mut Frame, state: &PagerState, area: Rect, theme: Theme)
         Style::default().fg(theme.muted),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), status_area);
+}
+
+fn render_content_search_panel(
+    frame: &mut Frame,
+    state: &mut ContentSearchPanelState,
+    area: Rect,
+    theme: Theme,
+    marks: &HashSet<PathBuf>,
+) {
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let mut header_spans = vec![
+        Span::styled(" Content ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(state.query.clone(), Style::default().fg(theme.accent)),
+        Span::raw(format!(" in {} ", state.root.display())),
+    ];
+    if let Some(error) = &state.error {
+        header_spans.push(Span::styled(
+            format!("{error} "),
+            Style::default().fg(theme.error),
+        ));
+    } else if state.done {
+        header_spans.push(Span::raw(format!(
+            "{} hit(s){} ",
+            state.results.len(),
+            if state.truncated { " (truncated)" } else { "" }
+        )));
+    } else {
+        header_spans.push(Span::styled(
+            format!(
+                "searching… {} hit(s) · {} file(s) scanned ",
+                state.results.len(),
+                state.scanned_files
+            ),
+            Style::default().fg(theme.warning),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), header);
+
+    let (list_area, context_area) = if body.height >= 8 {
+        let [list, context] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(6)]).areas(body);
+        (list, Some(context))
+    } else {
+        (body, None)
+    };
+
+    let height = usize::from(list_area.height);
+    let offset = list::visible_offset(state.results.len(), Some(state.selected), height);
+    let end = (offset + height).min(state.results.len());
+    let lines: Vec<Line<'static>> = state.results[offset..end]
+        .iter()
+        .enumerate()
+        .map(|(row, item)| {
+            let index = offset + row;
+            let marker = if index == state.selected { "> " } else { "  " };
+            let marked = marks.contains(&item.path);
+            let mark = if marked { "● " } else { "  " };
+            let relative = item
+                .path
+                .strip_prefix(&state.root)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| item.path.display().to_string());
+            let style = if index == state.selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("{marker}{mark}"),
+                    if marked {
+                        Style::default().fg(theme.accent)
+                    } else {
+                        style
+                    },
+                ),
+                Span::styled(format!("{relative}:{}:{}", item.line, item.column), style),
+                Span::styled(format!("  {}", item.text), Style::default().fg(theme.muted)),
+            ])
+        })
+        .collect();
+    if lines.is_empty() && state.done && state.error.is_none() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "(no matches)",
+                Style::default().fg(theme.muted),
+            )),
+            list_area,
+        );
+    } else if lines.is_empty() && !state.done {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "Searching…",
+                Style::default().fg(theme.warning),
+            )),
+            list_area,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(Text::from(lines)), list_area);
+    }
+
+    if let Some(context_area) = context_area {
+        let mut context_lines = Vec::new();
+        if let Some(hit) = state.selected_result() {
+            let relative = hit
+                .path
+                .strip_prefix(&state.root)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| hit.path.display().to_string());
+            context_lines.push(Line::styled(
+                format!(" Context: {relative}"),
+                Style::default()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            let start_line = hit.line.saturating_sub(hit.context_before.len());
+            for (index, line) in hit.context_before.iter().enumerate() {
+                context_lines.push(Line::styled(
+                    format!("{:>5} │ {line}", start_line + index),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            context_lines.push(Line::styled(
+                format!("{:>5} │ {}", hit.line, hit.text),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            for (index, line) in hit.context_after.iter().enumerate() {
+                context_lines.push(Line::styled(
+                    format!("{:>5} │ {line}", hit.line + 1 + index),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(Text::from(context_lines)), context_area);
+    }
+
+    let selected = if state.results.is_empty() {
+        0
+    } else {
+        state.selected + 1
+    };
+    let progress = if let Some(error) = &state.error {
+        error.clone()
+    } else if state.done {
+        format!(
+            "{} hit(s){}",
+            state.results.len(),
+            if state.truncated { " truncated" } else { "" }
+        )
+    } else {
+        format!(
+            "searching… {} hit(s) · {} file(s)",
+            state.results.len(),
+            state.scanned_files
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                " {selected}/{} · {progress} · Space mark · n/N next · Enter open:line · Esc cancel",
+                state.results.len()
+            ),
+            Style::default().fg(theme.muted),
+        ))),
+        status,
+    );
 }
 
 fn render_search_panel(frame: &mut Frame, state: &mut SearchPanelState, area: Rect, theme: Theme) {

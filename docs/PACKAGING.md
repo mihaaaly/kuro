@@ -58,7 +58,7 @@ kuro-<version>/
 └── scripts/
 ```
 
-`git archive --prefix=kuro-0.1.0/ HEAD | gzip > kuro-0.1.0.tar.gz` creates a clean
+`git archive --prefix=kuro-0.2.0/ HEAD | gzip > kuro-0.2.0.tar.gz` creates a clean
 archive from a tagged commit (or use `cargo package` after setting a `repository`
 field in `Cargo.toml` if publishing to crates.io).
 
@@ -93,7 +93,7 @@ The man page renders with `man ./man/kuro.1` (or `groff -man -Tutf8 man/kuro.1`)
 ```bash
 # Maintainer: Your Name <you@example.com>
 pkgname=kuro
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Fast terminal-native file manager with asynchronous previews"
 arch=('x86_64' 'aarch64')
@@ -150,7 +150,7 @@ viewer falls back to metadata.
 class Kuro < Formula
   desc "Fast terminal-native file manager with asynchronous previews"
   homepage "https://github.com/mihaaaly/kuro"
-  url "https://github.com/mihaaaly/kuro/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/mihaaaly/kuro/archive/refs/tags/v0.2.0.tar.gz"
   sha256 "REPLACE_WITH_ARCHIVE_SHA256"
   license "MIT"
 

@@ -8,7 +8,9 @@ mod open;
 #[cfg(test)]
 mod perf_tests;
 mod preview;
+mod session;
 mod signals;
+mod state;
 mod terminal;
 mod ui;
 mod viewer;
@@ -35,7 +37,9 @@ use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use crate::app::{Action, AppState};
 use crate::config::{CommandSpec, Config};
 use crate::event::AppEvent;
+use crate::fs::content_search::ContentSearchUpdate;
 use crate::fs::dir::DirResult;
+use crate::fs::git::GitResult;
 use crate::fs::op_worker::OpEvent;
 use crate::fs::search::SearchUpdate;
 use crate::fs::watcher::{FsChange, FsWatcher};
@@ -51,6 +55,7 @@ struct CliArgs {
     cwd_file: Option<PathBuf>,
     config: Option<PathBuf>,
     write_config: bool,
+    restore: bool,
     print_cwd: bool,
     print_selection: bool,
     help: bool,
@@ -98,6 +103,7 @@ Options:\n  \
   --print-selection     Print the final selected path on exit (if any)\n  \
   --config <PATH>       Use an alternate config file\n  \
   --write-config        Write the default config and exit\n  \
+  --restore             Restore tabs, sort, theme, and command history from the saved session\n  \
   -h, --help            Print this help and exit\n  \
   -V, --version         Print version and exit\n",
         env!("CARGO_PKG_VERSION")
@@ -141,6 +147,7 @@ where
                 parsed.select = Some(PathBuf::from(value));
             }
             Some("--write-config") => parsed.write_config = true,
+            Some("--restore") => parsed.restore = true,
             Some("--print-cwd") => parsed.print_cwd = true,
             Some("--print-selection") => parsed.print_selection = true,
             Some("-h") | Some("--help") => parsed.help = true,
@@ -279,7 +286,7 @@ fn real_main() -> Result<(), AppError> {
     } else {
         Picker::halfblocks()
     };
-    let mut app = AppState::new_with_targets(&start_tabs, config.clone());
+    let mut app = AppState::new_with_targets_and_restore(&start_tabs, config.clone(), cli.restore);
     if let Some(error) = config_error {
         app.set_config_error(error);
     }
@@ -288,6 +295,11 @@ fn real_main() -> Result<(), AppError> {
     let mut terminal = terminal::init_terminal()?;
     let result = run(&mut terminal, &mut app, picker, &config);
     let restore_result = terminal::restore_terminal();
+    let session_result = if result.is_ok() {
+        app.save_session()
+    } else {
+        Ok(())
+    };
     let mut output_error = None;
     if result.is_ok() {
         if let Some(path) = &cli.cwd_file
@@ -306,6 +318,9 @@ fn real_main() -> Result<(), AppError> {
     }
     result?;
     restore_result?;
+    if let Err(err) = session_result {
+        eprintln!("kuro: session: {err}");
+    }
     if let Some(err) = output_error {
         return Err(err.into());
     }
@@ -316,10 +331,19 @@ enum Flow {
     Continue,
     Quit,
     OpenEditor(PathBuf),
+    OpenEditorAt {
+        path: PathBuf,
+        line: usize,
+    },
     RunExecutable(PathBuf),
     SetMouseCapture(bool),
     CopyToClipboard(String),
     RunCommand(CommandSpec),
+    RunCommandWithPaths0 {
+        template: CommandSpec,
+        entry: PathBuf,
+        selected: Vec<PathBuf>,
+    },
 }
 
 struct LoopChannels<'a> {
@@ -327,7 +351,9 @@ struct LoopChannels<'a> {
     preview: &'a Receiver<WorkerResult>,
     archive: &'a Receiver<ArchiveResult>,
     directory: &'a Receiver<DirResult>,
+    git: &'a Receiver<GitResult>,
     search: &'a Receiver<SearchUpdate>,
+    content_search: &'a Receiver<ContentSearchUpdate>,
     operation: &'a Receiver<OpEvent>,
     fs: &'a Receiver<FsChange>,
     signals: &'a SignalHandle,
@@ -357,6 +383,7 @@ fn run(
         PreviewWorkerConfig {
             preview_cache_entries: config.preview.cache_entries,
             pdf_page_cache_pages: config.preview.pdf_cache_pages,
+            text_max_bytes: config.preview.text_max_bytes,
         },
     );
     let result_rx = worker.results().clone();
@@ -369,9 +396,13 @@ fn run(
     let dir_rx = app
         .directory_results()
         .expect("directory worker should be available");
+    let git_rx = app.git_results().expect("git worker should be available");
     let search_rx = app
         .search_results()
         .expect("search worker should be available");
+    let content_search_rx = app
+        .content_search_results()
+        .expect("content search worker should be available");
     let op_rx = app
         .operation_results()
         .expect("operation worker should be available");
@@ -401,7 +432,9 @@ fn run(
         &result_rx,
         &archive_rx,
         &dir_rx,
+        &git_rx,
         &search_rx,
+        &content_search_rx,
         &op_rx,
         &fs_rx,
         &signals,
@@ -423,7 +456,9 @@ fn main_loop(
     preview_rx: &Receiver<WorkerResult>,
     archive_rx: &Receiver<ArchiveResult>,
     dir_rx: &Receiver<DirResult>,
+    git_rx: &Receiver<GitResult>,
     search_rx: &Receiver<SearchUpdate>,
+    content_search_rx: &Receiver<ContentSearchUpdate>,
     op_rx: &Receiver<OpEvent>,
     fs_rx: &Receiver<FsChange>,
     signals: &SignalHandle,
@@ -433,7 +468,9 @@ fn main_loop(
         preview: preview_rx,
         archive: archive_rx,
         directory: dir_rx,
+        git: git_rx,
         search: search_rx,
+        content_search: content_search_rx,
         operation: op_rx,
         fs: fs_rx,
         signals,
@@ -450,6 +487,14 @@ fn main_loop(
                 let editor = app.editor_command();
                 if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
                     open_in_editor(&path, editor.as_deref())
+                }) {
+                    app.tab_mut().status_error = Some(format!("{}: {err}", path.display()));
+                }
+            }
+            Flow::OpenEditorAt { path, line } => {
+                let editor = app.editor_command();
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
+                    open_in_editor_at(&path, editor.as_deref(), Some(line))
                 }) {
                     app.tab_mut().status_error = Some(format!("{}: {err}", path.display()));
                 }
@@ -471,6 +516,19 @@ fn main_loop(
             Flow::RunCommand(spec) => {
                 let cwd = app.tab().cwd.clone();
                 if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
+                    run_command(&spec, &cwd)
+                }) {
+                    app.tab_mut().status_error = Some(format!("handler: {err}"));
+                }
+            }
+            Flow::RunCommandWithPaths0 {
+                template,
+                entry,
+                selected,
+            } => {
+                let cwd = app.tab().cwd.clone();
+                if let Err(err) = suspend_and_run(terminal, app, input, input_rx, signals, || {
+                    let (spec, _paths0_guard) = template.prepare(&entry, &selected, &cwd)?;
                     run_command(&spec, &cwd)
                 }) {
                     app.tab_mut().status_error = Some(format!("handler: {err}"));
@@ -530,13 +588,22 @@ fn suspend_and_run(
 }
 
 fn open_in_editor(path: &Path, editor: Option<&str>) -> io::Result<()> {
+    open_in_editor_at(path, editor, None)
+}
+
+fn open_in_editor_at(path: &Path, editor: Option<&str>, line: Option<usize>) -> io::Result<()> {
     let editor =
         editor.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "editor is not set"))?;
     let mut parts = editor.split_whitespace();
     let program = parts
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "editor is empty"))?;
-    let status = Command::new(program).args(parts).arg(path).status()?;
+    let mut command = Command::new(program);
+    command.args(parts);
+    if let Some(line) = line {
+        command.arg(format!("+{line}"));
+    }
+    let status = command.arg(path).status()?;
     if status.success() {
         Ok(())
     } else {
@@ -630,6 +697,14 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
                 }
                 // Stale directory snapshot: ignore without redrawing.
             },
+            recv(channels.git) -> message => {
+                if let Ok(result) = message
+                    && app.apply_git_result(result)
+                {
+                    return Flow::Continue;
+                }
+                // Stale git status snapshot: ignore without redrawing.
+            },
             recv(channels.search) -> message => {
                 if let Ok(update) = message
                     && app.apply_search_update(update)
@@ -637,6 +712,14 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
                     return Flow::Continue;
                 }
                 // Stale search update: ignore without redrawing.
+            },
+            recv(channels.content_search) -> message => {
+                if let Ok(update) = message
+                    && app.apply_content_search_update(update)
+                {
+                    return Flow::Continue;
+                }
+                // Stale content-search update: ignore without redrawing.
             },
             recv(channels.operation) -> message => {
                 if let Ok(event) = message
@@ -677,10 +760,20 @@ fn action_to_flow(action: Action) -> Flow {
         Action::Continue => Flow::Continue,
         Action::Quit => Flow::Quit,
         Action::OpenEditor(path) => Flow::OpenEditor(path),
+        Action::OpenEditorAt { path, line } => Flow::OpenEditorAt { path, line },
         Action::RunExecutable(path) => Flow::RunExecutable(path),
         Action::SetMouseCapture(enabled) => Flow::SetMouseCapture(enabled),
         Action::CopyToClipboard(text) => Flow::CopyToClipboard(text),
         Action::RunCommand(spec) => Flow::RunCommand(spec),
+        Action::RunCommandWithPaths0 {
+            template,
+            entry,
+            selected,
+        } => Flow::RunCommandWithPaths0 {
+            template,
+            entry,
+            selected,
+        },
     }
 }
 
@@ -723,6 +816,12 @@ mod tests {
 
         assert!(parse_args(args(&["--help"])).unwrap().help);
         assert!(parse_args(args(&["-h"])).unwrap().help);
+        assert!(parse_args(args(&["--restore"])).unwrap().restore);
+        assert!(
+            !parse_args(args(&["--config", "/tmp/kuro.toml"]))
+                .unwrap()
+                .restore
+        );
         assert!(parse_args(args(&["--version"])).unwrap().version);
         assert!(parse_args(args(&["-V"])).unwrap().version);
         assert!(parse_args(args(&["--config"])).is_err());
@@ -733,6 +832,7 @@ mod tests {
         assert!(usage.contains("--select"));
         assert!(usage.contains("--print-cwd"));
         assert!(usage.contains("--print-selection"));
+        assert!(usage.contains("--restore"));
     }
 
     #[test]

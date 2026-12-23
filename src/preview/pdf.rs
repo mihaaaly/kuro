@@ -51,6 +51,8 @@ const PDF_TOOL_TIMEOUT_MS: u64 = 15_000;
 /// Explicit cache caps for rendered PDF pages and page counts.
 pub const PDF_PAGE_CACHE_CAPACITY: usize = 4;
 pub const PDF_COUNT_CACHE_CAPACITY: usize = 16;
+/// Bounded cache for `pdftotext` fallback output per page.
+pub const PDF_TEXT_CACHE_CAPACITY: usize = 16;
 
 /// External terminal-safe PDF tools discovered on `PATH`.
 #[derive(Debug, Clone, Default)]
@@ -404,11 +406,15 @@ pub fn extract_page_text_cancellable(
     Some((lines, truncated))
 }
 
+type PdfTextKey = (PathBuf, u16, usize);
+type PdfTextValue = (Vec<String>, bool);
+
 /// Cached PDF page renderer shared by the preview worker.
 pub struct PdfRenderer {
     tools: PdfTools,
     pages: Mutex<LruCache<(PathBuf, u16), Arc<DynamicImage>>>,
     counts: Mutex<LruCache<PathBuf, u32>>,
+    texts: Mutex<LruCache<PdfTextKey, PdfTextValue>>,
 }
 
 impl PdfRenderer {
@@ -428,6 +434,9 @@ impl PdfRenderer {
             counts: Mutex::new(LruCache::new(
                 NonZeroUsize::new(PDF_COUNT_CACHE_CAPACITY).expect("non-zero cache capacity"),
             )),
+            texts: Mutex::new(LruCache::new(
+                NonZeroUsize::new(PDF_TEXT_CACHE_CAPACITY).expect("non-zero cache capacity"),
+            )),
         }
     }
 
@@ -444,6 +453,62 @@ impl PdfRenderer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.texts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Extracts page text via `pdftotext`, caching successful fallback output
+    /// within the bounded page cache.
+    pub fn extract_page_text_cancellable(
+        &self,
+        path: &Path,
+        page: u16,
+        max_bytes: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(Vec<String>, bool)> {
+        let key = (path.to_path_buf(), page, max_bytes);
+        {
+            let mut cache = self
+                .texts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(text) = cache.get(&key) {
+                return Some(text.clone());
+            }
+        }
+        let extracted =
+            extract_page_text_cancellable(path, page, &self.tools, max_bytes, cancelled);
+        if let Some(text) = &extracted
+            && !cancelled()
+        {
+            let mut cache = self
+                .texts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.put(key, text.clone());
+        }
+        extracted
+    }
+
+    /// Builds browse-pane PDF summary lines for `page`, using cached page
+    /// counts and page text output.
+    pub fn preview_summary_lines_page_cancellable(
+        &self,
+        path: &Path,
+        page: u16,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Vec<String>, bool), String> {
+        preview_summary_lines_impl(
+            path,
+            page,
+            &self.tools,
+            &|| self.page_count_cancellable(path, cancelled),
+            &|target| {
+                self.extract_page_text_cancellable(path, target, MAX_PREVIEW_BYTES, cancelled)
+            },
+        )
     }
 
     pub fn page_count_cancellable(
@@ -572,28 +637,46 @@ pub fn preview_summary_lines_cancellable(
     tools: &PdfTools,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Vec<String>, bool), String> {
+    preview_summary_lines_impl(
+        path,
+        0,
+        tools,
+        &|| pdf_page_count_cancellable(path, tools, cancelled),
+        &|page| extract_page_text_cancellable(path, page, tools, MAX_PREVIEW_BYTES, cancelled),
+    )
+}
+
+fn preview_summary_lines_impl(
+    path: &Path,
+    page: u16,
+    tools: &PdfTools,
+    count_pages: &dyn Fn() -> u32,
+    extract: &dyn Fn(u16) -> Option<(Vec<String>, bool)>,
+) -> Result<(Vec<String>, bool), String> {
     if !path.is_file() {
         return Err("not a regular file".to_string());
     }
     let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
     let mut header = sniff_pdf_header(path);
-    let pages = pdf_page_count_cancellable(path, tools, cancelled);
+    let pages = count_pages();
+    let page_count = pages.max(1);
+    let max_page = (page_count - 1).min(u32::from(u16::MAX)) as u16;
+    let page = page.min(max_page);
     let mut lines = vec![format!("PDF — {} page(s), {}", pages, format_size(size))];
     if let Some(version) = header.take() {
         lines[0].push_str(&format!(", PDF {version}"));
     }
     if tools.pdftotext.is_some()
-        && let Some((text_lines, truncated)) =
-            extract_page_text_cancellable(path, 0, tools, MAX_PREVIEW_BYTES, cancelled)
+        && let Some((text_lines, truncated)) = extract(page)
     {
         lines.push(String::new());
-        lines.push("Page 1 text:".to_string());
+        lines.push(format!("Page {} of {} text:", page + 1, page_count));
         lines.extend(text_lines);
         return Ok((lines, truncated));
     }
     lines.push(String::new());
     if tools.pdftoppm.is_some() {
-        lines.push("Press Enter to render pages in the terminal viewer.".to_string());
+        lines.push("Press Enter to render pages; PageUp/PageDown step preview pages.".to_string());
     } else {
         lines.push(
             "Page rendering unavailable (pdftoppm/pdftotext not found); showing metadata only."
@@ -619,14 +702,18 @@ fn sniff_pdf_header(path: &Path) -> Option<String> {
 
 /// Preview pane provider for PDFs.
 pub struct PdfPreviewer {
-    tools: PdfTools,
+    renderer: PdfRenderer,
 }
 
 impl PdfPreviewer {
     pub fn new() -> Self {
         Self {
-            tools: PdfTools::detect(),
+            renderer: PdfRenderer::new(PdfTools::detect()),
         }
+    }
+
+    pub fn clear_caches(&self) {
+        self.renderer.clear_caches();
     }
 }
 
@@ -654,10 +741,14 @@ impl Previewer for PdfPreviewer {
     fn preview_cancellable(
         &self,
         entry: &crate::fs::FileEntry,
-        _ctx: &super::PreviewContext,
+        ctx: &super::PreviewContext,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> PreviewContent {
-        match preview_summary_lines_cancellable(&entry.path, &self.tools, cancelled) {
+        match self.renderer.preview_summary_lines_page_cancellable(
+            &entry.path,
+            ctx.pdf_page,
+            cancelled,
+        ) {
             Ok((lines, truncated)) => PreviewContent::Text {
                 lines: lines.into_iter().map(ratatui::text::Line::raw).collect(),
                 truncated,
@@ -759,6 +850,49 @@ mod tests {
         let (lines, truncated) = extract_page_text(&path, 0, &tools, 1024).unwrap();
         assert!(!truncated);
         assert_eq!(lines, vec!["hello from page", "second line"]);
+    }
+
+    #[test]
+    fn fallback_text_output_is_cached_per_page() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("doc.pdf");
+        fs::write(&path, b"%PDF-1.7\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let count = tmp.path().join("count");
+            let script = tmp.path().join("fake_pdftotext");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho x >> '{}'\nprintf 'page text\\n'\n",
+                    count.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let renderer = PdfRenderer::new(PdfTools {
+                pdftotext: Some(script),
+                ..PdfTools::disabled()
+            });
+            let first = renderer
+                .extract_page_text_cancellable(&path, 0, MAX_PREVIEW_BYTES, &|| false)
+                .unwrap();
+            let second = renderer
+                .extract_page_text_cancellable(&path, 0, MAX_PREVIEW_BYTES, &|| false)
+                .unwrap();
+            assert_eq!(first, second);
+            assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
+            let third = renderer
+                .extract_page_text_cancellable(&path, 1, MAX_PREVIEW_BYTES, &|| false)
+                .unwrap();
+            assert_eq!(third.0, vec!["page text"]);
+            assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
+            assert_eq!(
+                renderer.texts.lock().unwrap().cap().get(),
+                PDF_TEXT_CACHE_CAPACITY
+            );
+        }
     }
 
     #[test]

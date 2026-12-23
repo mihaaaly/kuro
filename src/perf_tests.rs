@@ -85,6 +85,69 @@ fn bench_100k_directory_navigation() {
 
 #[test]
 #[ignore = "performance benchmark; run with --release --ignored --nocapture"]
+fn bench_100k_list_render_virtualization() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use std::collections::{HashMap, HashSet};
+
+    let entries: Vec<crate::fs::FileEntry> = (0..100_000u32)
+        .map(|index| crate::fs::FileEntry {
+            name: format!("entry-{index:06}.txt"),
+            path: Path::new("/tmp/kuro-bench").join(format!("entry-{index:06}.txt")),
+            is_dir: false,
+            size: 0,
+            mode: 0o644,
+            is_symlink: false,
+            is_special: false,
+            mtime: 0,
+        })
+        .collect();
+    let marks = HashSet::new();
+    let statuses = HashMap::new();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let frames = 60u32;
+    let start = Instant::now();
+    for _ in 0..frames {
+        terminal
+            .draw(|frame| {
+                crate::ui::list::render(
+                    frame,
+                    Rect::new(0, 0, 120, 30),
+                    "Current: /tmp/kuro-bench",
+                    &entries,
+                    crate::ui::list::ListDecor {
+                        selected: Some(50_000),
+                        marks: &marks,
+                        filter: None,
+                        statuses: &statuses,
+                        empty_text: "(empty)",
+                    },
+                    crate::ui::theme::Theme::default(),
+                );
+            })
+            .unwrap();
+    }
+    let elapsed = start.elapsed();
+    let per_frame_ms = elapsed.as_secs_f64() * 1000.0 / f64::from(frames);
+    let threshold = release_threshold(1_500, 10_000);
+    println!(
+        "BENCH list_100k_render frames={} total_ms={} per_frame_ms={:.2} threshold_ms={}",
+        frames,
+        elapsed.as_millis(),
+        per_frame_ms,
+        threshold.as_millis()
+    );
+    assert!(
+        elapsed < threshold,
+        "100k-entry list rendering took {:?} (threshold {:?})",
+        elapsed,
+        threshold
+    );
+}
+
+#[test]
+#[ignore = "performance benchmark; run with --release --ignored --nocapture"]
 fn bench_rapid_key_repeat_preview_cancellation() {
     let tmp = TempDir::new().unwrap();
     let mut files = Vec::new();
@@ -228,7 +291,7 @@ fn bench_syntax_highlight_cpu() {
         other => panic!("expected highlighted text, got {other:?}"),
     }
 
-    let threshold = release_threshold(2_000, 15_000);
+    let threshold = release_threshold(30, 500);
     println!(
         "BENCH syntax_highlight bytes={} cold_ms={} warm_ms={} threshold_ms={}",
         code.len(),
@@ -240,6 +303,75 @@ fn bench_syntax_highlight_cpu() {
         warm_elapsed < threshold,
         "syntax highlight took {:?} (threshold {:?})",
         warm_elapsed,
+        threshold
+    );
+}
+
+#[test]
+#[ignore = "performance benchmark; run with --release --ignored --nocapture"]
+fn bench_content_search_walk() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let filler =
+        "let value = value.wrapping_mul(31).wrapping_add(7); // filler line for benchmark\n";
+    for dir in 0..10u32 {
+        let dir_path = root.join(format!("dir-{dir:02}"));
+        fs::create_dir(&dir_path).unwrap();
+        for file in 0..10u32 {
+            let mut body = String::new();
+            for line in 0..60u32 {
+                if file == 5 && line == 30 {
+                    body.push_str("// needle is here\n");
+                } else {
+                    body.push_str(filler);
+                }
+            }
+            fs::write(dir_path.join(format!("file-{file:02}.txt")), body).unwrap();
+        }
+    }
+
+    let mut worker = crate::fs::content_search::ContentSearchWorker::spawn();
+    let options = crate::fs::content_search::ContentSearchOptions {
+        max_files: 10_000,
+        max_file_bytes: 64 * 1024,
+        max_hits: 1_000,
+        ..crate::fs::content_search::ContentSearchOptions::default()
+    };
+    let start = Instant::now();
+    let generation = worker.request(root, "needle", options);
+    let mut hits = 0usize;
+    let mut scanned_bytes = 0u64;
+    loop {
+        let update = worker
+            .results()
+            .recv_timeout(Duration::from_secs(30))
+            .expect("content search should finish within 30s");
+        if update.generation != generation {
+            continue;
+        }
+        hits += update.hits.len();
+        scanned_bytes = scanned_bytes.max(update.scanned_bytes);
+        if update.done {
+            assert!(update.error.is_none());
+            break;
+        }
+    }
+    let elapsed = start.elapsed();
+    worker.shutdown();
+    assert_eq!(hits, 10);
+
+    let threshold = release_threshold(3_000, 20_000);
+    println!(
+        "BENCH content_search files=100 hits={} scanned_bytes={} elapsed_ms={} threshold_ms={}",
+        hits,
+        scanned_bytes,
+        elapsed.as_millis(),
+        threshold.as_millis()
+    );
+    assert!(
+        elapsed < threshold,
+        "content search took {:?} (threshold {:?})",
+        elapsed,
         threshold
     );
 }

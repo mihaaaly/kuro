@@ -198,8 +198,15 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
     } else {
         viewer::render(frame, app);
     }
-    if let Some(modal) = &app.modal {
-        modal::render(frame, modal, app.theme);
+    if let Some(modal) = app.modal.clone() {
+        let completions: Vec<String> = match &modal {
+            modal::ModalState::Input {
+                purpose: modal::InputPurpose::Command,
+                value,
+            } => app.command_completions_for_render(value).to_vec(),
+            _ => Vec::new(),
+        };
+        modal::render(frame, &modal, app.theme, &completions);
     }
 }
 
@@ -217,6 +224,7 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
 
     let tab = app.tab();
     let empty_marks = HashSet::new();
+    let empty_statuses = std::collections::HashMap::new();
     if let Some(parent_area) = layout.parent {
         list::render(
             frame,
@@ -227,6 +235,7 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
                 selected: app.parent_selected(),
                 marks: &empty_marks,
                 filter: None,
+                statuses: &empty_statuses,
                 empty_text: "(empty)",
             },
             theme,
@@ -252,6 +261,7 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
             selected: current_selected,
             marks: &tab.marks,
             filter: tab.filter.as_deref(),
+            statuses: &tab.git_status,
             empty_text,
         },
         theme,
@@ -482,6 +492,37 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
             app.views.push(crate::viewer::View::Help(0));
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.views.pop();
+            let mut content_search = crate::viewer::ContentSearchPanelState::new(
+                tmp.path().to_path_buf(),
+                "hello".to_string(),
+                1,
+            );
+            content_search.done = true;
+            content_search.results = vec![crate::fs::content_search::ContentSearchHit {
+                path: tmp.path().join("ok.txt"),
+                line: 1,
+                column: 1,
+                text: "hello".to_string(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
+            }];
+            app.views
+                .push(crate::viewer::View::ContentSearch(content_search));
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.views.pop();
+            app.views.push(crate::viewer::View::Trash(
+                crate::viewer::TrashViewState::new(
+                    std::path::PathBuf::from("/Trash"),
+                    vec![crate::fs::trash::TrashListing {
+                        original: std::path::PathBuf::from("/project/notes.txt"),
+                        trashed: std::path::PathBuf::from("/Trash/files/notes.txt"),
+                        info: std::path::PathBuf::from("/Trash/info/notes.txt.trashinfo"),
+                        deletion_date: "2026-01-02T03:04:05".to_string(),
+                    }],
+                ),
+            ));
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
             app.views.pop();
             app.modal = Some(crate::ui::modal::ModalState::ConfirmRun {

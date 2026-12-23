@@ -50,6 +50,7 @@ const CLI_FLAGS: &[&str] = &[
     "--print-selection",
     "--config",
     "--write-config",
+    "--restore",
     "--help",
     "--version",
 ];
@@ -98,6 +99,10 @@ fn keybindings_doc_lists_every_action_default_keys_and_description() {
     assert!(KEYBINDINGS.contains("Hex viewer"));
     assert!(KEYBINDINGS.contains("Archive browser"));
     assert!(KEYBINDINGS.contains("PDF viewer"));
+    assert!(KEYBINDINGS.contains("Content search results"));
+    assert!(CONFIG.contains("[search]"));
+    assert!(CONFIG.contains("[session]"));
+    assert!(CONFIG.contains("[history]"));
 }
 
 #[test]
@@ -163,6 +168,20 @@ fn config_doc_covers_schema_defaults_themes_roles_and_env() {
         "pdf_cache_pages",
         "[delete]",
         "use_trash",
+        "[git]",
+        "show_status",
+        "diff_preview",
+        "[search]",
+        "engine",
+        "regex",
+        "max_hits",
+        "max_file_bytes",
+        "max_files",
+        "[history]",
+        "persist_journal",
+        "[session]",
+        "restore",
+        "XDG_STATE_HOME",
         "[theme]",
         "name",
         "depth",
@@ -299,4 +318,16 @@ fn man_page_mentions_environment_and_config_paths() {
     ] {
         assert!(man.contains(term), "man page is missing {term}");
     }
+}
+
+#[test]
+fn keybindings_doc_lists_command_mode_surface() {
+    for info in crate::app::command::COMMAND_TABLE {
+        let needle = format!(":{}", info.name);
+        assert!(
+            KEYBINDINGS.contains(&needle),
+            "docs/KEYBINDINGS.md is missing command {needle}"
+        );
+    }
+    assert!(README.contains("command mode"));
 }

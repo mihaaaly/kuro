@@ -23,7 +23,7 @@ fn parent_child_navigation_remembers_position() {
     assert_eq!(app.tab().selected, 1);
     app.handle_key(key(KeyCode::Char('G')));
     assert_eq!(app.tab().selected, 2);
-    app.handle_key(key(KeyCode::Char('g')));
+    app.handle_key(key(KeyCode::Home));
     assert_eq!(app.tab().selected, 0);
 
     // Entering a regular file is a no-op.
@@ -196,6 +196,12 @@ fn type_text(app: &mut AppState, text: &str) {
     for ch in text.chars() {
         app.handle_key(key(KeyCode::Char(ch)));
     }
+}
+
+fn run_command_line(app: &mut AppState, text: &str) -> Action {
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(app, text);
+    app.handle_key(key(KeyCode::Enter))
 }
 
 #[test]
@@ -953,6 +959,148 @@ fn recursive_search_streams_results_and_jumps() {
         crate::fs::normalize_path(&tmp.path().join("sub"))
     );
     assert_eq!(app.selected_entry().unwrap().name, "needle_target.txt");
+}
+
+#[test]
+fn content_search_streams_hits_marks_and_opens_at_line() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("sub")).unwrap();
+    let mut body = String::new();
+    for line in 1..=50 {
+        if line == 40 {
+            body.push_str("needle target line\n");
+        } else {
+            body.push_str(&format!("line {line}\n"));
+        }
+    }
+    let target = tmp.path().join("sub/target.txt");
+    fs::write(&target, body).unwrap();
+    fs::write(tmp.path().join("other.txt"), "needle here\n").unwrap();
+    let mut app = settled_app(tmp.path());
+    app.set_terminal_size(60, 10);
+
+    app.handle_key(key(KeyCode::Char('g')));
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::Input {
+            purpose: InputPurpose::ContentSearchQuery,
+            ..
+        })
+    ));
+    type_text(&mut app, "needle");
+    app.handle_key(key(KeyCode::Enter));
+
+    let expected_target = crate::fs::normalize_path(&target);
+    let rx = app
+        .content_search_results()
+        .expect("content search worker available");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let update = rx
+            .recv_timeout(remaining)
+            .expect("content search update should arrive");
+        if app.apply_content_search_update(update)
+            && let Some(View::ContentSearch(state)) = app.views.last()
+            && state.done
+        {
+            assert_eq!(state.results.len(), 2);
+            assert!(state.scanned_files >= 2);
+            break;
+        }
+    }
+
+    // n/N cycle results.
+    let initial = match app.views.last() {
+        Some(View::ContentSearch(state)) => state.selected,
+        _ => panic!("content search view should be open"),
+    };
+    app.handle_key(key(KeyCode::Char('n')));
+    let next = match app.views.last() {
+        Some(View::ContentSearch(state)) => state.selected,
+        _ => panic!("content search view should be open"),
+    };
+    assert_ne!(initial, next);
+    app.handle_key(key(KeyCode::Char('N')));
+    assert!(matches!(
+        app.views.last(),
+        Some(View::ContentSearch(state)) if state.selected == initial
+    ));
+
+    // Select the nested target hit, mark it, and verify marks survive pruning.
+    while let Some(View::ContentSearch(state)) = app.views.last() {
+        if state
+            .selected_result()
+            .is_some_and(|hit| hit.path == expected_target)
+        {
+            break;
+        }
+        app.handle_key(key(KeyCode::Char('j')));
+    }
+    app.handle_key(key(KeyCode::Char(' ')));
+    assert!(app.tab().marks.contains(&expected_target));
+    assert_eq!(
+        app.marked_or_selected_paths(),
+        vec![expected_target.clone()]
+    );
+
+    // Enter opens the pager scrolled to the hit line when no editor is set.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+    match app.views.last() {
+        Some(View::Pager(pager)) => {
+            assert_eq!(pager.path, expected_target);
+            assert_eq!(pager.scroll_y, 39);
+            assert_eq!(pager.line_count(), 50);
+        }
+        _ => panic!("pager should be open"),
+    }
+    app.handle_key(key(KeyCode::Esc));
+    assert!(matches!(app.views.last(), Some(View::ContentSearch(_))));
+
+    // With an editor configured, Enter requests the editor at the hit line.
+    app.set_editor(Some("vi".to_string()));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Action::OpenEditorAt {
+            path: expected_target,
+            line: 40,
+        }
+    );
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.is_browsing());
+}
+
+#[test]
+fn content_search_escaping_closes_and_ignores_stale_updates() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("notes.txt"), "needle\n").unwrap();
+    let mut app = settled_app(tmp.path());
+    app.handle_key(key(KeyCode::Char('g')));
+    type_text(&mut app, "needle");
+    app.handle_key(key(KeyCode::Enter));
+    let generation = match app.views.last() {
+        Some(View::ContentSearch(state)) => state.generation,
+        _ => panic!("content search view should be open"),
+    };
+    let stale = ContentSearchUpdate {
+        generation: generation + 99,
+        hits: vec![crate::fs::content_search::ContentSearchHit {
+            path: crate::fs::normalize_path(&tmp.path().join("notes.txt")),
+            line: 1,
+            column: 1,
+            text: "needle".to_string(),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
+        }],
+        scanned_files: 1,
+        scanned_bytes: 7,
+        done: true,
+        truncated: false,
+        error: None,
+    };
+    assert!(!app.apply_content_search_update(stale));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.is_browsing());
 }
 
 #[test]
@@ -1900,4 +2048,841 @@ fn external_media_and_pdf_handlers_use_path_and_fall_back_when_missing() {
     app.tab_mut().preview_target = None;
     assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
     assert!(matches!(app.modal, Some(ModalState::Metadata { .. })));
+}
+
+#[test]
+fn command_tabnew_opens_path_or_cwd() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    let root = crate::fs::normalize_path(tmp.path());
+
+    assert_eq!(run_command_line(&mut app, "tabnew alpha"), Action::Continue);
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active_tab, 1);
+    assert_eq!(
+        app.tab().cwd,
+        crate::fs::normalize_path(&tmp.path().join("alpha"))
+    );
+    assert_eq!(app.tabs[0].cwd, root);
+
+    assert_eq!(run_command_line(&mut app, "tabnew"), Action::Continue);
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active_tab, 2);
+    assert_eq!(
+        app.tab().cwd,
+        crate::fs::normalize_path(&tmp.path().join("alpha"))
+    );
+
+    assert_eq!(
+        run_command_line(&mut app, "tabnew missing"),
+        Action::Continue
+    );
+    assert_eq!(app.tabs.len(), 3);
+    assert!(app.tab().status_error.is_some());
+}
+
+#[test]
+fn command_mkdir_and_touch_use_operation_worker() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+
+    assert_eq!(
+        run_command_line(&mut app, "mkdir created"),
+        Action::Continue
+    );
+    settle(&mut app);
+    assert!(tmp.path().join("created").is_dir());
+    assert_eq!(app.selected_entry().unwrap().name, "created");
+
+    assert_eq!(
+        run_command_line(&mut app, "touch created.txt"),
+        Action::Continue
+    );
+    settle(&mut app);
+    assert!(tmp.path().join("created.txt").is_file());
+    assert_eq!(app.selected_entry().unwrap().name, "created.txt");
+    assert!(app.tab().status_error.is_none());
+}
+
+#[test]
+fn command_sort_filter_theme_open_select_and_root() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+
+    assert_eq!(
+        run_command_line(&mut app, "sort name reverse"),
+        Action::Continue
+    );
+    assert_eq!(app.sort.key, crate::fs::SortKey::Name);
+    assert!(app.sort.reverse);
+    assert_eq!(app.tab().entries[0].name, "beta");
+
+    assert_eq!(run_command_line(&mut app, "filter zeta"), Action::Continue);
+    settle(&mut app);
+    assert_eq!(app.tab().filter.as_deref(), Some("zeta"));
+    assert!(app.tab().filter_input.is_some());
+    assert_eq!(app.tab().entries.len(), 1);
+    assert_eq!(app.tab().entries[0].name, "zeta.txt");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.tab().filter_input.is_none());
+    assert_eq!(app.tab().filter.as_deref(), Some("zeta"));
+
+    assert_eq!(run_command_line(&mut app, "select beta"), Action::Continue);
+    assert!(app.tab().filter.is_none());
+    assert_eq!(app.selected_entry().unwrap().name, "beta");
+
+    let before_theme = app.theme;
+    assert_eq!(run_command_line(&mut app, "theme light"), Action::Continue);
+    assert!(app.tab().status_error.is_none());
+    assert_eq!(app.config.theme.name, "light");
+    assert_ne!(app.theme, before_theme);
+    let light_theme = app.theme;
+    assert_eq!(
+        run_command_line(&mut app, "theme definitely-not-a-theme"),
+        Action::Continue
+    );
+    assert_eq!(app.theme, light_theme);
+    assert!(
+        app.tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|error| error.contains("unknown theme"))
+    );
+
+    assert_eq!(run_command_line(&mut app, "open alpha"), Action::Continue);
+    settle(&mut app);
+    assert_eq!(
+        app.tab().cwd,
+        crate::fs::normalize_path(&tmp.path().join("alpha"))
+    );
+
+    assert_eq!(
+        run_command_line(&mut app, "select nested.txt"),
+        Action::Continue
+    );
+    assert_eq!(app.selected_entry().unwrap().name, "nested.txt");
+    assert_eq!(
+        run_command_line(&mut app, "select missing.txt"),
+        Action::Continue
+    );
+    assert!(
+        app.tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|error| error.contains("No such entry"))
+    );
+
+    let root_file = tmp.path().join("zeta.txt");
+    assert_eq!(
+        run_command_line(&mut app, &format!("open {}", root_file.display())),
+        Action::Continue
+    );
+    assert!(matches!(app.views.last(), Some(View::Pager(_))));
+
+    // Root detection jumps to the nearest project marker.
+    fs::write(tmp.path().join("Cargo.toml"), b"[package]\n").unwrap();
+    let nested = tmp.path().join("alpha");
+    let mut rooted = settled_app(&nested);
+    assert_eq!(run_command_line(&mut rooted, "root"), Action::Continue);
+    settle(&mut rooted);
+    assert_eq!(rooted.tab().cwd, crate::fs::normalize_path(tmp.path()));
+    assert_eq!(run_command_line(&mut rooted, "root"), Action::Continue);
+    assert!(
+        rooted
+            .status_message
+            .as_deref()
+            .is_some_and(|message| message.contains("Already at project root"))
+    );
+}
+
+#[test]
+fn command_open_missing_path_reports_error() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    assert_eq!(
+        run_command_line(&mut app, "open no-such-file"),
+        Action::Continue
+    );
+    assert!(
+        app.tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|error| error.contains("no-such-file"))
+    );
+}
+
+#[test]
+fn command_shell_preserves_text_and_is_not_expanded() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    assert_eq!(
+        run_command_line(&mut app, "shell echo  'a  b' {path}"),
+        Action::RunCommand(CommandSpec::Shell("echo  'a  b' {path}".to_string()))
+    );
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn command_quit_aliases_return_quit() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    assert_eq!(run_command_line(&mut app, "q"), Action::Quit);
+    assert_eq!(run_command_line(&mut app, "quit"), Action::Quit);
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn command_unknown_reports_near_match_or_table() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    assert_eq!(run_command_line(&mut app, "them"), Action::Continue);
+    assert!(
+        app.tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|error| error.contains(":theme"))
+    );
+    assert_eq!(run_command_line(&mut app, "zzz"), Action::Continue);
+    assert!(
+        app.tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|error| error.contains(":cd") && error.contains(":quit"))
+    );
+}
+
+#[test]
+fn command_tab_completion_cycles_and_completes_paths() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "t");
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(command_input_value(&app), "tabnew");
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(command_input_value(&app), "theme");
+    app.handle_key(key(KeyCode::BackTab));
+    assert_eq!(command_input_value(&app), "tabnew");
+    app.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(command_input_value(&app), "tabnewx");
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "cd al");
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(command_input_value(&app), "cd alpha");
+    app.handle_key(key(KeyCode::Enter));
+    settle(&mut app);
+    assert_eq!(
+        app.tab().cwd,
+        crate::fs::normalize_path(&tmp.path().join("alpha"))
+    );
+}
+
+fn command_input_value(app: &AppState) -> String {
+    match &app.modal {
+        Some(ModalState::Input {
+            purpose: InputPurpose::Command,
+            value,
+        }) => value.clone(),
+        other => panic!("expected command input modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn command_history_browses_with_arrows_and_dedups() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    assert_eq!(run_command_line(&mut app, "sort size"), Action::Continue);
+    assert_eq!(run_command_line(&mut app, "sort mtime"), Action::Continue);
+    assert_eq!(run_command_line(&mut app, "sort mtime"), Action::Continue);
+    assert_eq!(app.command_history, vec!["sort size", "sort mtime"]);
+
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "draft");
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(command_input_value(&app), "sort mtime");
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(command_input_value(&app), "sort size");
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(command_input_value(&app), "sort size");
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(command_input_value(&app), "sort mtime");
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(command_input_value(&app), "draft");
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(command_input_value(&app), "draft");
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char(':')));
+    assert_eq!(command_input_value(&app), "");
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(command_input_value(&app), "sort mtime");
+    app.handle_key(key(KeyCode::Esc));
+}
+
+#[test]
+fn jump_root_action_and_command_navigate_to_project_root() {
+    let tmp = fixture();
+    std::fs::write(tmp.path().join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
+    let mut app = settled_app(tmp.path());
+    let root = crate::fs::normalize_path(tmp.path());
+    app.load_dir(root.join("alpha"), None);
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, root.join("alpha"));
+
+    let action = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+    assert_eq!(action, Action::Continue);
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, root);
+
+    let action = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+    assert_eq!(action, Action::Continue);
+    settle(&mut app);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("Already at project root"))
+    );
+}
+
+#[test]
+fn toggle_diff_action_requires_config_and_toggles_tab_state() {
+    let tmp = fixture();
+    let mut disabled = settled_app(tmp.path());
+    let action = disabled.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+    assert_eq!(action, Action::Continue);
+    assert!(
+        disabled
+            .tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|error| error.contains("diff_preview"))
+    );
+    assert!(!disabled.tab().diff_preview);
+
+    let config = crate::config::Config::parse("[git]\ndiff_preview = true\n").unwrap();
+    let mut app = settled_app_with_config(tmp.path(), config);
+    assert!(app.tab().diff_preview);
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+    assert!(!app.tab().diff_preview);
+    assert_eq!(app.status_message.as_deref(), Some("Git diff preview: off"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+    assert!(app.tab().diff_preview);
+    assert_eq!(app.status_message.as_deref(), Some("Git diff preview: on"));
+}
+
+#[test]
+fn apply_git_result_is_generation_and_directory_guarded() {
+    let tmp = fixture();
+    let config = crate::config::Config::parse("[git]\nshow_status = true\n").unwrap();
+    let mut app = settled_app_with_config(tmp.path(), config);
+    let cwd = app.tab().cwd.clone();
+    let generation = app.dir_generation;
+    let mut statuses = std::collections::HashMap::new();
+    let alpha = cwd.join("alpha");
+    statuses.insert(alpha.clone(), crate::fs::git::GitStatus::Added);
+    let result = crate::fs::git::GitResult {
+        generation,
+        dir: cwd.clone(),
+        statuses,
+    };
+    assert!(app.apply_git_result(result.clone()));
+    assert_eq!(
+        app.tab().git_status.get(&alpha),
+        Some(&crate::fs::git::GitStatus::Added)
+    );
+
+    let stale = crate::fs::git::GitResult {
+        generation: generation.saturating_sub(1),
+        dir: cwd.clone(),
+        statuses: std::collections::HashMap::new(),
+    };
+    assert!(!app.apply_git_result(stale));
+    assert!(app.tab().git_status.contains_key(&alpha));
+
+    let wrong_dir = crate::fs::git::GitResult {
+        generation,
+        dir: cwd.join("alpha"),
+        statuses: std::collections::HashMap::new(),
+    };
+    assert!(!app.apply_git_result(wrong_dir));
+    assert!(app.tab().git_status.contains_key(&alpha));
+}
+
+#[test]
+fn trash_view_lists_entries_and_restores_with_rename_conflict_policy() {
+    let tmp = TempDir::new().unwrap();
+    let trash_root = tmp.path().join("Trash");
+    let original = tmp.path().join("note.txt");
+    fs::write(&original, b"old-trash-content").unwrap();
+    let record = crate::fs::trash::move_to_trash_in(&original, &trash_root).unwrap();
+    fs::write(&original, b"new-current-content").unwrap();
+
+    let mut app = settled_app(tmp.path());
+    app.set_trash_root(trash_root.clone());
+    assert_eq!(run_command_line(&mut app, "trash list"), Action::Continue);
+    match app.views.last() {
+        Some(View::Trash(state)) => {
+            assert_eq!(state.entries.len(), 1);
+            assert_eq!(state.entries[0].original, original);
+            assert_eq!(state.entries[0].trashed, record.trashed);
+        }
+        _ => panic!("trash view should be open"),
+    }
+
+    app.handle_key(key(KeyCode::Enter));
+    crate::test_support::settle_app_with_conflict(&mut app, Some(KeyCode::Char('r')));
+    assert!(app.modal.is_none());
+    assert_eq!(fs::read(&original).unwrap(), b"new-current-content");
+    let mut restored_old = false;
+    for entry in fs::read_dir(tmp.path()).unwrap().flatten() {
+        let path = entry.path();
+        if path != original && path.is_file() && fs::read(&path).unwrap() == b"old-trash-content" {
+            restored_old = true;
+        }
+    }
+    assert!(
+        restored_old,
+        "rename policy should restore to a unique path"
+    );
+    assert!(
+        !crate::fs::trash::list_trash(&trash_root)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.original == original),
+        "restored entry should leave the trash"
+    );
+    match app.views.last() {
+        Some(View::Trash(state)) => assert!(state.entries.is_empty()),
+        _ => panic!("trash view should remain open after restore"),
+    }
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.is_browsing());
+}
+
+#[test]
+fn trash_view_skip_leaves_conflict_entry_and_overwrite_replaces_target() {
+    let tmp = TempDir::new().unwrap();
+    let trash_root = tmp.path().join("Trash");
+    let original = tmp.path().join("item.txt");
+    fs::write(&original, b"old").unwrap();
+    let record = crate::fs::trash::move_to_trash_in(&original, &trash_root).unwrap();
+    fs::write(&original, b"new").unwrap();
+
+    let mut app = settled_app(tmp.path());
+    app.set_trash_root(trash_root.clone());
+    run_command_line(&mut app, "trash list");
+    app.handle_key(key(KeyCode::Enter));
+    crate::test_support::settle_app_with_conflict(&mut app, Some(KeyCode::Char('s')));
+    assert_eq!(fs::read(&original).unwrap(), b"new");
+    assert!(record.trashed.exists());
+    match app.views.last() {
+        Some(View::Trash(state)) => assert_eq!(state.entries.len(), 1),
+        _ => panic!("trash view should remain open"),
+    }
+
+    app.handle_key(key(KeyCode::Enter));
+    crate::test_support::settle_app_with_conflict(&mut app, Some(KeyCode::Char('o')));
+    assert_eq!(fs::read(&original).unwrap(), b"old");
+    assert!(!record.trashed.exists());
+    match app.views.last() {
+        Some(View::Trash(state)) => assert!(state.entries.is_empty()),
+        _ => panic!("trash view should remain open"),
+    }
+}
+
+#[test]
+fn persisted_journal_survives_restart_and_undoes_created_entry() {
+    let tmp = TempDir::new().unwrap();
+    let journal_path = tmp.path().join("state/journal");
+    let mut config = Config::default();
+    config.history.persist_journal = true;
+    let mut app = settled_app_with_config(tmp.path(), config.clone());
+    app.set_journal_path(journal_path.clone());
+    assert_eq!(
+        run_command_line(&mut app, "mkdir created"),
+        Action::Continue
+    );
+    settle(&mut app);
+    let created = tmp.path().join("created");
+    assert!(created.is_dir());
+    let saved = crate::fs::journal::load_journal(&journal_path).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].label, "mkdir");
+    app.shutdown_workers();
+
+    let mut restarted = settled_app_with_config(tmp.path(), config.clone());
+    restarted.config.history.persist_journal = false;
+    restarted.set_journal_path(journal_path.clone());
+    restarted.config.history.persist_journal = true;
+    restarted.set_journal_path(journal_path.clone());
+    assert_eq!(restarted.undo_stack.len(), 1);
+    restarted.start_undo();
+    settle(&mut restarted);
+    assert!(!created.exists());
+    restarted.shutdown_workers();
+}
+
+#[test]
+fn persisted_journal_load_keeps_stale_trash_restore_conflict_safe() {
+    let tmp = TempDir::new().unwrap();
+    let trash_root = tmp.path().join("Trash");
+    let original = tmp.path().join("conflict.txt");
+    fs::write(&original, b"old").unwrap();
+    let record = crate::fs::trash::move_to_trash_in(&original, &trash_root).unwrap();
+    fs::write(&original, b"outside-change").unwrap();
+    let op = crate::fs::op_worker::JournalOp {
+        label: "trash".to_string(),
+        entries: vec![crate::fs::op_worker::JournalEntry::Trashed {
+            original: record.original.clone(),
+            trashed: record.trashed.clone(),
+            info: record.info.clone(),
+        }],
+    };
+    let journal_path = tmp.path().join("state/journal");
+    crate::fs::journal::save_journal(&journal_path, &[op]).unwrap();
+    let mut app = settled_app(tmp.path());
+    app.config.history.persist_journal = true;
+    app.set_journal_path(journal_path.clone());
+    assert_eq!(app.undo_stack.len(), 1);
+    app.start_undo();
+    settle(&mut app);
+    assert_eq!(fs::read(&original).unwrap(), b"outside-change");
+    assert!(record.trashed.exists());
+    assert!(app.tab().status_error.is_some());
+    app.shutdown_workers();
+}
+
+#[test]
+fn session_persistence_roundtrips_tabs_history_sort_theme_and_commands() {
+    let tmp = TempDir::new().unwrap();
+    let root = crate::fs::normalize_path(tmp.path());
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("a").join("a.txt"), b"a").unwrap();
+    fs::create_dir(root.join("b")).unwrap();
+    fs::write(root.join("b").join("b.txt"), b"b").unwrap();
+    let session_path = tmp.path().join("state/session.toml");
+
+    let mut app = settled_app(&root);
+    app.set_session_path(session_path.clone());
+    app.select_first();
+    assert!(app.enter_selected());
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, root.join("a"));
+    // Go back to root so tab 0 carries forward history pointing at `a`.
+    app.handle_key(key(KeyCode::Char('[')));
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, root);
+    assert_eq!(app.tab().history.forward.len(), 1);
+    assert_eq!(app.tab().history.forward[0].path, root.join("a"));
+
+    assert_eq!(
+        run_command_line(&mut app, "sort size reverse"),
+        Action::Continue
+    );
+    settle(&mut app);
+    assert_eq!(run_command_line(&mut app, "theme light"), Action::Continue);
+    assert_eq!(
+        run_command_line(&mut app, &format!("tabnew {}", root.join("b").display())),
+        Action::Continue
+    );
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.active_tab, 1);
+    assert_eq!(app.tab().cwd, root.join("b"));
+    assert!(app.tab().entries.iter().any(|entry| entry.name == "b.txt"));
+    app.tab_mut().marks.insert(root.join("b/b.txt"));
+    app.clipboard = Some(Clipboard::Copy(vec![root.join("b/b.txt")]));
+    let expected_selected = app.selected_entry().unwrap().name.clone();
+    let expected_history = app.command_history.clone();
+    assert!(
+        expected_history
+            .iter()
+            .any(|line| line.contains("theme light"))
+    );
+    assert!(expected_history.iter().any(|line| line.contains("tabnew")));
+
+    app.save_session_to(&session_path).unwrap();
+    let encoded = fs::read_to_string(&session_path).unwrap();
+    assert!(!encoded.contains("clipboard"));
+    assert!(!encoded.contains("marks"));
+    let saved = crate::session::load_session(&session_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.tabs.len(), 2);
+    assert_eq!(saved.active_tab, 1);
+    assert_eq!(saved.theme.as_deref(), Some("light"));
+    assert_eq!(saved.sort.key, "size");
+    assert!(saved.sort.reverse);
+    assert_eq!(saved.command_history, expected_history);
+    assert!(
+        saved.tabs[0]
+            .forward
+            .iter()
+            .any(|entry| entry.path == root.join("a"))
+    );
+    assert_eq!(
+        saved.tabs[1].selected.as_deref(),
+        Some(expected_selected.as_str())
+    );
+    app.shutdown_workers();
+
+    let mut restored = settled_app(&root);
+    restored.set_session_path(session_path.clone());
+    restored.restore_session_from_file(&session_path).unwrap();
+    settle(&mut restored);
+    assert_eq!(restored.tabs.len(), 2);
+    assert_eq!(restored.active_tab, 1);
+    assert_eq!(restored.tab().cwd, root.join("b"));
+    assert_eq!(
+        restored.selected_entry().map(|entry| entry.name.as_str()),
+        Some(expected_selected.as_str())
+    );
+    assert_eq!(restored.sort.key, crate::fs::SortKey::Size);
+    assert!(restored.sort.reverse);
+    assert_eq!(restored.config.theme.name, "light");
+    assert_eq!(restored.command_history, expected_history);
+    assert!(restored.clipboard.is_none());
+    assert!(restored.tab().marks.is_empty());
+    assert_eq!(restored.tabs[0].cwd, root);
+    assert!(
+        restored.tabs[0]
+            .history
+            .forward
+            .iter()
+            .any(|entry| entry.path == root.join("a"))
+    );
+    // Navigation history remains usable after restore.
+    restored.active_tab = 0;
+    restored.refresh_active_tab();
+    settle(&mut restored);
+    assert_eq!(restored.tab().cwd, root);
+    restored.handle_key(key(KeyCode::Char(']')));
+    settle(&mut restored);
+    assert_eq!(restored.tab().cwd, root.join("a"));
+    restored.shutdown_workers();
+}
+
+#[test]
+fn pdf_preview_pages_step_and_clamp_in_browse_pane() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("doc.pdf");
+    fs::write(&path, b"%PDF-1.7\n").unwrap();
+    let mut app = settled_app(tmp.path());
+    let worker =
+        crate::preview::worker::PreviewWorker::spawn(crate::preview::PreviewRegistry::new());
+    app.attach_preview_worker(worker);
+    {
+        let tab = app.tab_mut();
+        tab.preview_target = Some(path.clone());
+        tab.preview_kind = FileKind::Pdf;
+        tab.preview = PreviewContent::Text {
+            lines: vec![Line::raw("PDF — 3 page(s), 1 KB")],
+            truncated: false,
+        };
+    }
+    assert_eq!(app.tab().preview_pdf_page, 0);
+    assert_eq!(app.handle_key(key(KeyCode::PageUp)), Action::Continue);
+    assert_eq!(app.tab().preview_pdf_page, 0);
+    assert_eq!(app.handle_key(key(KeyCode::PageDown)), Action::Continue);
+    assert_eq!(app.tab().preview_pdf_page, 1);
+    assert_eq!(app.handle_key(key(KeyCode::PageDown)), Action::Continue);
+    assert_eq!(app.tab().preview_pdf_page, 2);
+    let generation = app.tab().preview_generation;
+    assert_eq!(app.handle_key(key(KeyCode::PageDown)), Action::Continue);
+    assert_eq!(app.tab().preview_pdf_page, 2);
+    assert_eq!(app.tab().preview_generation, generation);
+    assert_eq!(app.handle_key(key(KeyCode::PageUp)), Action::Continue);
+    assert_eq!(app.tab().preview_pdf_page, 1);
+    app.shutdown_workers();
+}
+
+#[test]
+fn session_restore_skips_missing_directories_and_rejects_corrupt_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = crate::fs::normalize_path(tmp.path());
+    let existing = root.join("kept");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("item.txt"), b"x").unwrap();
+    let missing = root.join("gone");
+    let session_path = tmp.path().join("session.toml");
+    let data = crate::session::SessionData {
+        active_tab: 1,
+        tabs: vec![
+            crate::session::SessionTab {
+                cwd: missing,
+                ..Default::default()
+            },
+            crate::session::SessionTab {
+                cwd: existing.clone(),
+                selected: Some("item.txt".to_string()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    crate::session::save_session(&session_path, &data).unwrap();
+
+    let mut app = settled_app(&root);
+    app.set_session_path(session_path.clone());
+    app.restore_session_from_file(&session_path).unwrap();
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("skipped 1 missing tab(s)")),
+        "status_message: {:?}",
+        app.status_message
+    );
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.active_tab, 0);
+    assert_eq!(app.tab().cwd, existing);
+    assert_eq!(
+        app.selected_entry().map(|entry| entry.name.as_str()),
+        Some("item.txt")
+    );
+    app.shutdown_workers();
+
+    let corrupt_path = tmp.path().join("corrupt.toml");
+    fs::write(&corrupt_path, "version = 1\ntabs = [").unwrap();
+    let mut untouched = settled_app(&root);
+    let before_cwd = untouched.tab().cwd.clone();
+    let before_tabs = untouched.tabs.len();
+    assert!(untouched.restore_session_from_file(&corrupt_path).is_err());
+    assert_eq!(untouched.tab().cwd, before_cwd);
+    assert_eq!(untouched.tabs.len(), before_tabs);
+    untouched.shutdown_workers();
+}
+
+#[test]
+fn new_tab_inherits_diff_preview_setting() {
+    let tmp = fixture();
+    let config = Config::parse("[git]\ndiff_preview = true\n").unwrap();
+    let mut app = settled_app_with_config(tmp.path(), config);
+    assert!(app.tab().diff_preview);
+    assert_eq!(app.handle_key(key(KeyCode::Char('t'))), Action::Continue);
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.tab().diff_preview);
+    app.shutdown_workers();
+}
+
+#[test]
+fn content_search_updates_apply_while_pager_is_open() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("notes.txt");
+    fs::write(&file, b"one\nneedle\nthree\n").unwrap();
+    let mut app = settled_app(tmp.path());
+    app.set_editor(None);
+
+    let mut panel = crate::viewer::ContentSearchPanelState::new(
+        tmp.path().to_path_buf(),
+        "needle".to_string(),
+        42,
+    );
+    panel
+        .results
+        .push(crate::fs::content_search::ContentSearchHit {
+            path: file.clone(),
+            line: 2,
+            column: 1,
+            text: "needle".to_string(),
+            context_before: vec!["one".to_string()],
+            context_after: vec!["three".to_string()],
+        });
+    app.views.push(View::ContentSearch(panel));
+
+    // Open the first hit in the pager while search is still running.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::Continue);
+    assert!(matches!(app.views.last(), Some(View::Pager(_))));
+
+    // A streaming completion arrives while the pager is stacked above ContentSearch.
+    assert!(
+        !app.apply_content_search_update(crate::fs::content_search::ContentSearchUpdate {
+            generation: 42,
+            hits: vec![crate::fs::content_search::ContentSearchHit {
+                path: file,
+                line: 3,
+                column: 1,
+                text: "three".to_string(),
+                context_before: Vec::new(),
+                context_after: Vec::new(),
+            }],
+            scanned_files: 1,
+            scanned_bytes: 17,
+            done: true,
+            truncated: false,
+            error: None,
+        })
+    );
+
+    // Closing the pager reveals the completed results instead of hanging on searching.
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Continue);
+    match app.views.last() {
+        Some(View::ContentSearch(state)) => {
+            assert!(state.done);
+            assert_eq!(state.results.len(), 2);
+        }
+        _ => panic!("expected ContentSearch view beneath pager"),
+    }
+    app.shutdown_workers();
+}
+
+#[test]
+fn command_completion_render_keeps_active_tab_cycle() {
+    let tmp = fixture();
+    let mut app = settled_app(tmp.path());
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "t");
+    assert_eq!(
+        app.command_completions_for_render("t"),
+        &["tabnew", "theme", "touch", "trash"]
+    );
+    app.handle_key(key(KeyCode::Tab));
+    let ModalState::Input { value, .. } = app.modal.as_ref().unwrap() else {
+        panic!("expected command input modal");
+    };
+    let current = value.clone();
+    assert_eq!(current, "tabnew");
+    assert_eq!(
+        app.command_completions_for_render(&current),
+        &["tabnew", "theme", "touch", "trash"]
+    );
+    app.shutdown_workers();
+}
+
+#[test]
+fn custom_action_with_paths0_uses_paths0_action_variant() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a.txt"), b"a").unwrap();
+    fs::write(root.join("b.txt"), b"b").unwrap();
+    let config = Config::parse(
+        r#"
+        [[actions]]
+        name = "nul"
+        description = "paths0 action"
+        keys = ["F3"]
+        command = ["xargs", "-0", "-a", "{paths0}", "echo"]
+        "#,
+    )
+    .unwrap();
+    let mut app = settled_app_with_config(root, config);
+    let normalized = crate::fs::normalize_path(root);
+    app.tab_mut().marks.insert(normalized.join("a.txt"));
+    app.tab_mut().marks.insert(normalized.join("b.txt"));
+    match app.handle_key(key(KeyCode::F(3))) {
+        Action::RunCommandWithPaths0 {
+            template, selected, ..
+        } => {
+            assert!(template.uses_paths0());
+            assert_eq!(selected.len(), 2);
+        }
+        other => panic!("expected RunCommandWithPaths0, got {other:?}"),
+    }
+    app.shutdown_workers();
 }

@@ -16,7 +16,7 @@ active bindings, including your custom remaps and custom actions (see
 | `l`, `Right`, `Enter` | `enter` | enter directory / open file |
 | `[`, `Alt+Left` | `history_back` | history back |
 | `]`, `Alt+Right` | `history_forward` | history forward |
-| `g` | `first` | first entry |
+| `Home` | `first` | first entry |
 | `G` | `last` | last entry |
 | `.` | `toggle_hidden` | toggle hidden files |
 | `a` | `new_entry` | new file or directory |
@@ -39,10 +39,13 @@ active bindings, including your custom remaps and custom actions (see
 | `n` | `next_match` | next filter match |
 | `N` | `previous_match` | previous filter match |
 | `f` | `search` | recursive filename search |
+| `g` | `content_search` | recursive content search |
 | `x` | `hex_view` | open in hex viewer |
 | `?` | `help` | keybinding help |
-| `:` | `command` | command mode (:cd, :path) |
+| `:` | `command` | command mode (:cd, :tabnew, :sort, ...) |
 | `~` | `jump_home` | jump to home directory |
+| `Alt+r` | `jump_root` | jump to project root |
+| `Alt+g` | `toggle_diff` | toggle git diff preview |
 | `t` | `new_tab` | new tab |
 | `w` | `close_tab` | close tab |
 | `Tab` | `next_tab` | next tab |
@@ -58,6 +61,8 @@ active bindings, including your custom remaps and custom actions (see
 | `M` | `toggle_mouse` | toggle mouse capture |
 | `Ctrl+d` | `preview_scroll_down` | scroll preview down |
 | `Ctrl+u` | `preview_scroll_up` | scroll preview up |
+| `PageDown` | `preview_page_next` | next preview page |
+| `PageUp` | `preview_page_previous` | previous preview page |
 
 Notes:
 
@@ -70,6 +75,44 @@ Notes:
   the status bar instead.
 - `M` toggles mouse capture at runtime. Mouse is off by default unless
   `KURO_MOUSE=1` or `mouse = true` in config.
+
+## Command mode
+
+Press `:` to open the command line.
+
+| Command | Behavior |
+|---------|----------|
+| `:cd <path>`, `:path <path>` | Navigate to a directory (`:cd` with no path shows the current directory). |
+| `:tabnew [path]` | Open a new tab at `path` (or the current directory). |
+| `:mkdir <name>` | Create a directory in the current directory. |
+| `:touch <name>` | Create or update a file in the current directory. |
+| `:sort <name\|size\|mtime\|extension> [reverse]` | Set the sort key, optionally reversing the order. |
+| `:filter <pattern>` | Start the incremental directory filter pre-filled with `pattern`. |
+| `:theme <name>` | Switch to a built-in theme at runtime (`default`, `dark`, `light`, `high-contrast`, `solarized`). |
+| `:open <path>` | Navigate to a directory or open a file with the normal `Enter` dispatch. |
+| `:select <path>` | Move the selection to an entry in the current directory. |
+| `:root` | Jump to the nearest project root (`.git`, `Cargo.toml`, `package.json`, `pyproject.toml`, or `go.mod`). The `jump_root` action (default `Alt+r`) does the same. |
+| `:trash list` | Open the trash view listing trashed entries with restore and conflict handling. |
+| `:shell <cmd>` | Suspend the TUI and run `cmd` through `sh -c` in the current directory. |
+| `:q`, `:quit` | Quit kuro. |
+
+Command input supports `Tab` completion for command names, filesystem paths, sort
+keys, `reverse`, `list`, and themes. `Up`/`Down` browse the in-memory command history,
+`Ctrl+U` clears the input, and `Esc` cancels. Unknown commands report near matches
+or the full command list in the status bar.
+
+### Trash view
+
+Opened with `:trash list`.
+
+| Keys | Action |
+|------|--------|
+| `j`/`k`, `Down`/`Up` | move selection |
+| `g`/`G`, `Home`/`End` | first / last entry |
+| `PageDown`/`PageUp` | move 10 entries |
+| `Enter` | restore selected entry (conflicts prompt skip/rename/overwrite) |
+| `r` | refresh from the trash root |
+| `Esc`, `q` | close |
 
 ## Viewer and overlay keys
 
@@ -132,6 +175,9 @@ whitespace-separated hex byte tokens such as `de ad be ef`. Searches scan at mos
 
 ### PDF viewer
 
+In the browse preview pane, `PageDown`/`PageUp` step through PDF summary
+pages and reuse cached `pdftotext` fallback output.
+
 | Keys | Action |
 |------|--------|
 | `n`/`Right`/`PageDown` | next page |
@@ -154,9 +200,28 @@ whitespace-separated hex byte tokens such as `de ad be ef`. Searches scan at mos
 | `Enter` | jump to the selected result |
 | `Esc` | cancel search and close |
 
+### Content search results
+
+| Keys | Action |
+|------|--------|
+| `j`/`k`, `Down`/`Up`, `n`/`N` | move selection (cycles hits) |
+| `g`/`G`, `Home`/`End` | first / last hit |
+| `PageDown`/`PageUp` | move 10 hits |
+| `Space` | mark/unmark the selected hit's file |
+| `A` / `I` / `C` | mark all hit files / invert / clear marks |
+| `Enter` | open the selected hit at its line (`$EDITOR` with `+line`, or the pager) |
+| `Esc` | cancel the search and close |
+
+`g` opens the content-search prompt. Queries are case-insensitive plain text by
+default; prefix with `re:` or set `[search] regex = true` to use a regular expression.
+Search skips `.git`, honors the hidden-file setting, skips binary files and symlinks,
+and is bounded by `[search] max_hits`, `max_file_bytes`, and `max_files`. Set
+`[search] engine = "ripgrep"` to use `rg` when it is on `PATH`, with automatic fallback
+to the built-in search.
+
 ### Modals and inputs
 
-- Text inputs (`a`, `r`, `f`, `:`): printable characters type, `Backspace` deletes,
+- Text inputs (`a`, `r`, `f`, `g`, `:`): printable characters type, `Backspace` deletes,
   `Ctrl+u` clears the line, `Enter` submits, `Esc` cancels.
 - Live filter (`/`): filters as you type, `Enter` commits the filter, `Esc` clears it.
 - Delete confirmation: `y`/`Y` confirms, `n`/`N`/`Esc` cancels.

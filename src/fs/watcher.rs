@@ -297,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn debouncer_coalesces_synthetic_event_burst() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::new(DEBOUNCE_DELAY);
+        for index in 0..200 {
+            debouncer.note(start + Duration::from_millis(index));
+        }
+        let expected = start + Duration::from_millis(199) + DEBOUNCE_DELAY;
+        assert_eq!(debouncer.deadline(), Some(expected));
+        assert!(!debouncer.take_if_due(expected - Duration::from_millis(1)));
+        assert!(debouncer.take_if_due(expected));
+        assert!(!debouncer.take_if_due(expected + Duration::from_millis(500)));
+        assert_eq!(debouncer.deadline(), None);
+    }
+
+    #[test]
     fn watcher_ignores_read_access_events() {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("read.txt");

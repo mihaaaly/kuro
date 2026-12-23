@@ -28,12 +28,15 @@ pub const MAX_DIR_PREVIEW_ENTRIES: usize = 200;
 pub struct PreviewContext {
     /// Inner cell size available in the preview pane.
     pub image_size: Size,
+    /// Zero-based page shown for paged previews such as PDF summaries.
+    pub pdf_page: u16,
 }
 
 impl Default for PreviewContext {
     fn default() -> Self {
         Self {
             image_size: Size::new(80, 24),
+            pdf_page: 0,
         }
     }
 }
@@ -77,6 +80,11 @@ pub enum PreviewContent {
         lines: Vec<Line<'static>>,
         truncated: bool,
     },
+    /// Compact git diff for a modified file, rendered with diff colors.
+    Diff {
+        lines: Vec<String>,
+        truncated: bool,
+    },
     Metadata(MetadataInfo),
     Image(image::ImagePreview),
     Error(String),
@@ -92,6 +100,7 @@ impl PreviewContent {
                 entries, truncated, ..
             } => entries.len() + usize::from(*truncated),
             Self::Text { lines, truncated } => lines.len() + usize::from(*truncated),
+            Self::Diff { lines, truncated } => lines.len() + usize::from(*truncated),
         }
     }
 
@@ -157,6 +166,7 @@ impl<T: Previewer + ?Sized> Previewer for std::sync::Arc<T> {
 pub struct PreviewRegistry {
     previewers: Vec<Box<dyn Previewer>>,
     image_previewer: std::sync::Arc<image::ImagePreviewer>,
+    pdf_previewer: std::sync::Arc<pdf::PdfPreviewer>,
 }
 
 impl PreviewRegistry {
@@ -196,15 +206,17 @@ impl PreviewRegistry {
             picker,
             image_cache_entries,
         ));
+        let pdf_previewer = std::sync::Arc::new(pdf::PdfPreviewer::new());
         let mut registry = Self {
             previewers: Vec::new(),
             image_previewer: std::sync::Arc::clone(&image_previewer),
+            pdf_previewer: std::sync::Arc::clone(&pdf_previewer),
         };
         // `register` inserts at the front, so add lower priority first.
         registry.register(Box::new(text::TextPreviewer::with_max_bytes(
             text_max_bytes,
         )));
-        registry.register(Box::new(pdf::PdfPreviewer::new()));
+        registry.register(Box::new(pdf_previewer));
         registry.register(Box::new(archive::ArchivePreviewer));
         registry.register(Box::new(media::MediaPreviewer));
         registry.register(Box::new(image_previewer.clone()));
@@ -222,6 +234,12 @@ impl PreviewRegistry {
     /// viewer, keeping the decoded-image budget bounded in one cache.
     pub fn image_previewer(&self) -> std::sync::Arc<image::ImagePreviewer> {
         std::sync::Arc::clone(&self.image_previewer)
+    }
+
+    /// Shared PDF browse-pane previewer so worker invalidation clears its
+    /// cached `pdftotext` fallback pages too.
+    pub fn pdf_previewer(&self) -> std::sync::Arc<pdf::PdfPreviewer> {
+        std::sync::Arc::clone(&self.pdf_previewer)
     }
 
     /// Registers a previewer with higher priority than existing ones.

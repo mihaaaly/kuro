@@ -163,7 +163,39 @@ pub fn build_lines_with(
             }
             out
         }
+        PreviewContent::Diff { lines, truncated } => {
+            let mut out: Vec<Line<'static>> =
+                lines.iter().map(|line| diff_line(line, theme)).collect();
+            if *truncated {
+                out.push(Line::styled(
+                    format!("(truncated at {})", fs::format_size(text_cap as u64)),
+                    dim_style,
+                ));
+            }
+            out
+        }
     }
+}
+
+fn diff_line(line: &str, theme: Theme) -> Line<'static> {
+    let style = if line.starts_with("+++") || line.starts_with("---") {
+        Style::default()
+            .fg(theme.muted)
+            .add_modifier(Modifier::BOLD)
+    } else if line.starts_with('+') {
+        Style::default().fg(theme.success)
+    } else if line.starts_with('-') {
+        Style::default().fg(theme.error)
+    } else if line.starts_with("@@") {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else if line.starts_with("diff --git") || line.starts_with("index ") {
+        Style::default().fg(theme.muted)
+    } else {
+        Style::default()
+    };
+    Line::styled(line.to_string(), style)
 }
 
 fn metadata_lines(info: &MetadataInfo) -> Vec<Line<'static>> {

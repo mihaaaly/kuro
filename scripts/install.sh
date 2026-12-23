@@ -15,7 +15,7 @@ Install kuro.
 Usage: install.sh [OPTIONS]
 
 Options:
-  -v, --version <TAG>   Install a specific release (e.g. v0.1.0); default: latest
+  -v, --version <TAG>   Install a specific release (e.g. v0.2.0); default: latest
   -d, --dir <DIR>       Install directory (default: $HOME/.local/bin)
   -h, --help            Show this help
 
@@ -27,7 +27,7 @@ Environment:
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh | sh
-  sh scripts/install.sh --dir ~/.local/bin --version v0.1.0
+  sh scripts/install.sh --dir ~/.local/bin --version v0.2.0
 USAGE
 }
 

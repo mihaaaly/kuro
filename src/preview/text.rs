@@ -1,10 +1,14 @@
 //! Text and source-code previewer with syntect syntax highlighting.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use lru::LruCache;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use syntect::easy::HighlightLines;
@@ -24,6 +28,21 @@ pub const TAB_WIDTH: usize = 4;
 /// Number of leading bytes scanned for NUL bytes to detect binary files.
 pub const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const THEME_NAME: &str = "base16-ocean.dark";
+/// Number of leading lines highlighted eagerly. Preview panes are much shorter
+/// than this; the margin keeps scrolling smooth without paying for syntax
+/// highlighting on an entire large file.
+const HIGHLIGHT_WINDOW_LINES: usize = 256;
+/// Bounded cache of highlighted windows keyed by path and window content.
+const HIGHLIGHT_CACHE_ENTRIES: usize = 32;
+/// Lines longer than this are left plain so pathological inputs cannot make a
+/// single syntect step quadratic.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct HighlightCacheKey {
+    path: PathBuf,
+    content_hash: u64,
+}
 
 struct SyntaxAssets {
     syntaxes: SyntaxSet,
@@ -331,21 +350,79 @@ fn highlight(path: &Path, text: &str) -> Vec<Line<'static>> {
         .themes
         .get(THEME_NAME)
         .or_else(|| assets.themes.themes.values().next());
-    match (syntax, theme) {
-        (Some(syntax), Some(theme)) => highlight_syntect(text, syntax, theme, &assets.syntaxes),
-        _ => plain_lines(text),
+    let (Some(syntax), Some(theme)) = (syntax, theme) else {
+        return plain_lines(text);
+    };
+
+    let window_lines = text.lines().take(HIGHLIGHT_WINDOW_LINES).count();
+    let mut hasher = DefaultHasher::new();
+    let mut included = 0usize;
+    for line in text.lines().take(window_lines) {
+        line.hash(&mut hasher);
+        included += 1;
     }
+    included.hash(&mut hasher);
+    let key = HighlightCacheKey {
+        path: path.to_path_buf(),
+        content_hash: hasher.finish(),
+    };
+    {
+        let mut cache = highlight_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(lines) = cache.get(&key) {
+            let mut out = lines.clone();
+            append_plain_tail(&mut out, text, window_lines);
+            return out;
+        }
+    }
+
+    let mut lines = highlight_syntect_window(text, window_lines, syntax, theme, &assets.syntaxes);
+    {
+        let mut cache = highlight_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.put(key, lines.clone());
+    }
+    append_plain_tail(&mut lines, text, window_lines);
+    lines
 }
 
-fn highlight_syntect(
+fn highlight_cache() -> &'static Mutex<LruCache<HighlightCacheKey, Vec<Line<'static>>>> {
+    static CACHE: OnceLock<Mutex<LruCache<HighlightCacheKey, Vec<Line<'static>>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(HIGHLIGHT_CACHE_ENTRIES).expect("non-zero cache capacity"),
+        ))
+    })
+}
+
+fn append_plain_tail(lines: &mut Vec<Line<'static>>, text: &str, window_lines: usize) {
+    if text.lines().count() <= window_lines {
+        return;
+    }
+    lines.extend(
+        text.lines()
+            .skip(window_lines)
+            .map(|line| Line::raw(line.to_string())),
+    );
+}
+
+fn highlight_syntect_window(
     text: &str,
+    window_lines: usize,
     syntax: &SyntaxReference,
     theme: &Theme,
     syntaxes: &SyntaxSet,
 ) -> Vec<Line<'static>> {
     let mut highlighter = HighlightLines::new(syntax, theme);
-    let mut lines = Vec::new();
-    for line in text.lines() {
+    let mut lines = Vec::with_capacity(window_lines);
+    for line in text.lines().take(window_lines) {
+        if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            lines.push(Line::raw(line.to_string()));
+            continue;
+        }
         match highlighter.highlight_line(line, syntaxes) {
             Ok(ranges) => {
                 let spans: Vec<Span<'static>> = ranges
@@ -568,6 +645,29 @@ mod tests {
             .map(|line| line.spans.iter().map(|s| s.content.len()).sum::<usize>())
             .sum();
         assert_eq!(total, MAX_PREVIEW_BYTES - 1);
+    }
+
+    #[test]
+    fn large_preview_highlights_leading_window_and_reuses_cache() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("large.rs");
+        let mut content = String::new();
+        for index in 0..(HIGHLIGHT_WINDOW_LINES + 40) {
+            content.push_str(&format!("fn generated_{index}() -> u32 {{ {index} }}\n"));
+        }
+        fs::write(&path, &content).unwrap();
+        let first = preview_text(&path);
+        let second = preview_text(&path);
+        assert_eq!(first.1, second.1);
+        assert_eq!(first.0.len(), HIGHLIGHT_WINDOW_LINES + 40);
+        assert!(
+            first.0[0].spans.iter().any(|span| span.style.fg.is_some()),
+            "leading window should be highlighted"
+        );
+        let tail_line = &first.0[HIGHLIGHT_WINDOW_LINES + 10];
+        assert_eq!(tail_line.spans.len(), 1);
+        assert!(tail_line.spans[0].style.fg.is_none());
+        assert_eq!(line_chars(&first.0[0]), line_chars(&second.0[0]));
     }
 
     #[test]

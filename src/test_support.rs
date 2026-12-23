@@ -227,6 +227,11 @@ pub fn virtualize_root(app: &mut AppState, real_root: &Path, virtual_root: &str)
         for entry in &mut tab.parent_entries {
             entry.path = map(&entry.path);
         }
+        tab.git_status = tab
+            .git_status
+            .drain()
+            .map(|(path, status)| (map(&path), status))
+            .collect();
         for history in tab
             .history
             .back

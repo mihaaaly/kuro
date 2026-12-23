@@ -19,7 +19,18 @@ const VIEWER_NOTES: &[(&str, &str)] = &[
         "Hex/Archive/PDF",
         "q close · n/p page · e extract archive entry",
     ),
-    ("Modals/inputs", "Enter confirm · Esc cancel · Ctrl+U clear"),
+    (
+        "Content search (g)",
+        "plain text or re:<regex> · Space mark · n/N next · Enter open:line · Esc cancel",
+    ),
+    (
+        "Command mode",
+        "cd tabnew mkdir touch sort filter theme open select root trash list shell q/quit",
+    ),
+    (
+        "Modals/inputs",
+        "Enter confirm · Tab complete · ↑/↓ history · Esc cancel · Ctrl+U clear",
+    ),
 ];
 
 /// Total content lines rendered inside the help overlay (excluding the pinned footer).

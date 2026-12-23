@@ -1,5 +1,5 @@
 .\" Manual page for kuro
-.TH KURO 1 "2026-12-22" "kuro 0.1.0" "User Commands"
+.TH KURO 1 "2026-12-23" "kuro 0.2.0" "User Commands"
 .SH NAME
 kuro \- terminal-native file manager with asynchronous previews
 .SH SYNOPSIS
@@ -51,6 +51,16 @@ Use an alternate configuration file instead of
 .B \-\-write-config
 Write the documented default configuration to the config path and exit. The
 file is not overwritten if it already exists.
+.TP
+.B \-\-restore
+Restore tabs, selection, sort configuration, navigation history, theme override,
+and command history from
+.IR $XDG_STATE_HOME/kuro/session.toml
+(falling back to
+.IR ~/.local/state/kuro/session.toml ).
+Equivalent to setting
+.B [session] restore = true
+in the configuration file.
 .TP
 .BR \-h ", " \-\-help
 Print usage and exit.
@@ -119,7 +129,7 @@ Move selection.
 .BR h/l ", " Left/Right ", " Enter
 Parent directory / enter directory or open file.
 .TP
-.BR g/G
+.BR Home/G
 First/last entry.
 .TP
 .B .
@@ -151,6 +161,14 @@ Incremental directory filter; next/previous match.
 .TP
 .B f
 Recursive filename search with streaming results; Enter jumps to a result.
+.TP
+.B g
+Recursive content search (plain text or \fBre:\fR regex); Enter opens the hit at
+its line, Space marks the hit file, and Esc cancels.
+.TP
+.B :trash list
+Open the trash view; Enter restores the selected entry with skip/rename/overwrite
+conflict handling, r refreshes, and Esc/q closes.
 .TP
 .BR t ", " w ", " Tab ", " "Shift+Tab"
 New tab; close tab; next/previous tab.
@@ -197,9 +215,11 @@ See
 .I docs/KEYBINDINGS.md
 for the complete keymap, chord syntax, modal keys, and remapping rules.
 .SH CONFIGURATION
-The configuration file is TOML (schema \fBversion = 1\fR) with options for
+The configuration file is TOML (schema \fBversion = 2\fR; version 1 files remain
+accepted with v2 keys defaulted) with options for
 hidden files, symlink following, mouse, editor, sorting, layout (tabs and pane
-toggles), preview byte/cache limits, trash vs permanent delete, themes and
+toggles), preview byte/cache limits, trash vs permanent delete, git/search,
+persistent undo history, session restore, themes and
 color-depth fallbacks, keybindings, an ordered terminal handler registry,
 custom actions, external previewers, and optional terminal-safe external
 media/image/PDF openers. Invalid configs are reported in the status bar and

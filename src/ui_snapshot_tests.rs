@@ -12,8 +12,11 @@ use ratatui::text::Line;
 
 use crate::app::{ActiveOperation, AppState, Clipboard};
 use crate::fs::FileEntry;
+use crate::fs::content_search::ContentSearchHit;
+use crate::fs::git::GitStatus;
 use crate::fs::ops::OpProgress;
 use crate::fs::search::SearchMatch;
+use crate::fs::trash::TrashListing;
 use crate::preview::MetadataInfo;
 use crate::preview::PreviewContent;
 use crate::preview::archive::{ArchiveEntry, ArchiveListing};
@@ -23,8 +26,8 @@ use crate::test_support::{
 };
 use crate::ui::modal::{InputPurpose, ModalState, SymlinkFocus};
 use crate::viewer::{
-    ArchiveViewerState, HexViewerState, ImageViewerState, PagerState, PdfViewerState,
-    SearchPanelState, View,
+    ArchiveViewerState, ContentSearchPanelState, HexViewerState, ImageViewerState, PagerState,
+    PdfViewerState, SearchPanelState, TrashViewState, View,
 };
 
 fn snapshot_app() -> (Fixture, AppState) {
@@ -157,6 +160,47 @@ fn snapshot_status_bar_error_only() {
 }
 
 #[test]
+fn snapshot_browse_git_badges() {
+    let (_fixture, mut app) = snapshot_app();
+    {
+        let tab = app.tab_mut();
+        tab.git_status
+            .insert(PathBuf::from("/project/alpha"), GitStatus::Added);
+        tab.git_status
+            .insert(PathBuf::from("/project/beta"), GitStatus::Modified);
+        tab.git_status
+            .insert(PathBuf::from("/project/docs"), GitStatus::Conflicted);
+        tab.git_status
+            .insert(PathBuf::from("/project/notes.txt"), GitStatus::Untracked);
+    }
+    let screen = render_screen(&mut app, 100, 20);
+    assert_snapshot("browse_git_badges", &screen);
+    app.shutdown_workers();
+}
+
+#[test]
+fn snapshot_preview_diff() {
+    let (_fixture, mut app) = snapshot_app();
+    app.tab_mut().preview = PreviewContent::Diff {
+        lines: vec![
+            "diff --git a/notes.txt b/notes.txt".to_string(),
+            "index 1234567..89abcde 100644".to_string(),
+            "--- a/notes.txt".to_string(),
+            "+++ b/notes.txt".to_string(),
+            "@@ -1,3 +1,3 @@".to_string(),
+            " alpha".to_string(),
+            "-beta".to_string(),
+            "+BETA".to_string(),
+            " gamma".to_string(),
+        ],
+        truncated: false,
+    };
+    let screen = render_screen(&mut app, 100, 20);
+    assert_snapshot("preview_diff", &screen);
+    app.shutdown_workers();
+}
+
+#[test]
 fn snapshot_modal_input_new_entry() {
     let (_fixture, mut app) = snapshot_app();
     app.modal = Some(ModalState::Input {
@@ -165,6 +209,18 @@ fn snapshot_modal_input_new_entry() {
     });
     let screen = render_screen(&mut app, 80, 24);
     assert_snapshot("modal_input_new_entry", &screen);
+    app.shutdown_workers();
+}
+
+#[test]
+fn snapshot_modal_input_command_completions() {
+    let (_fixture, mut app) = snapshot_app();
+    app.modal = Some(ModalState::Input {
+        purpose: InputPurpose::Command,
+        value: "t".to_string(),
+    });
+    let screen = render_screen(&mut app, 80, 24);
+    assert_snapshot("modal_input_command_completions", &screen);
     app.shutdown_workers();
 }
 
@@ -432,6 +488,67 @@ fn snapshot_search_panel() {
     app.views.push(View::Search(search));
     let screen = render_screen(&mut app, 80, 12);
     assert_snapshot("view_search", &screen);
+    app.shutdown_workers();
+}
+
+#[test]
+fn snapshot_content_search_panel() {
+    let (_fixture, mut app) = snapshot_app();
+    let mut search =
+        ContentSearchPanelState::new(PathBuf::from("/project"), "needle".to_string(), 1);
+    search.done = true;
+    search.scanned_files = 12;
+    search.scanned_bytes = 4096;
+    search.results = vec![
+        ContentSearchHit {
+            path: PathBuf::from("/project/notes.txt"),
+            line: 2,
+            column: 3,
+            text: "  needle here".to_string(),
+            context_before: vec!["alpha".to_string()],
+            context_after: vec!["beta".to_string(), "gamma".to_string()],
+        },
+        ContentSearchHit {
+            path: PathBuf::from("/project/alpha/nested.txt"),
+            line: 7,
+            column: 1,
+            text: "needle in nested file".to_string(),
+            context_before: vec!["context before".to_string()],
+            context_after: Vec::new(),
+        },
+    ];
+    app.tab_mut()
+        .marks
+        .insert(PathBuf::from("/project/notes.txt"));
+    app.views.push(View::ContentSearch(search));
+    let screen = render_screen(&mut app, 90, 16);
+    assert_snapshot("view_content_search", &screen);
+    app.shutdown_workers();
+}
+
+#[test]
+fn snapshot_trash_view() {
+    let (_fixture, mut app) = snapshot_app();
+    let state = TrashViewState::new(
+        PathBuf::from("/Trash"),
+        vec![
+            TrashListing {
+                original: PathBuf::from("/project/notes.txt"),
+                trashed: PathBuf::from("/Trash/files/notes.txt"),
+                info: PathBuf::from("/Trash/info/notes.txt.trashinfo"),
+                deletion_date: "2026-01-02T03:04:05".to_string(),
+            },
+            TrashListing {
+                original: PathBuf::from("/project/alpha/old-report.pdf"),
+                trashed: PathBuf::from("/Trash/files/old-report.pdf"),
+                info: PathBuf::from("/Trash/info/old-report.pdf.trashinfo"),
+                deletion_date: "2025-12-31T23:59:59".to_string(),
+            },
+        ],
+    );
+    app.views.push(View::Trash(state));
+    let screen = render_screen(&mut app, 90, 12);
+    assert_snapshot("view_trash", &screen);
     app.shutdown_workers();
 }
 

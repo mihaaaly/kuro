@@ -1,12 +1,12 @@
 
-           ┌Help — keybindings [1-25/54] ↓──────────────────────────────────────────────┐
+           ┌Help — keybindings [1-25/61] ↓──────────────────────────────────────────────┐
            │ j, Down          move selection down                                       │
            │ k, Up            move selection up                                         │
            │ h, Left          go to parent directory                                    │
            │ l, Right, Enter  enter directory / open file                               │
            │ [, Alt+Left      history back                                              │
            │ ], Alt+Right     history forward                                           │
-           │ g                first entry                                               │
+           │ Home             first entry                                               │
            │ G                last entry                                                │
            │ .                toggle hidden files                                       │
            │ a                new file or directory                                     │

@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::Deserialize;
@@ -16,7 +18,7 @@ use crate::open::FileKind;
 use crate::preview::external::{ExternalOutput, ExternalPreviewerSpec};
 use crate::ui::theme::{self, ColorDepth, Theme};
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 pub const MAX_PREVIEW_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Top-level configuration loaded from `~/.config/kuro/config.toml` or
@@ -35,6 +37,10 @@ pub struct Config {
     pub layout: LayoutSettings,
     pub preview: PreviewSettings,
     pub delete: DeleteSettings,
+    pub git: GitSettings,
+    pub search: SearchSettings,
+    pub history: HistorySettings,
+    pub session: SessionSettings,
     pub theme: ThemeSettings,
     pub keybindings: BTreeMap<String, StringList>,
     pub actions: Vec<ActionConfig>,
@@ -55,6 +61,10 @@ impl Default for Config {
             layout: LayoutSettings::default(),
             preview: PreviewSettings::default(),
             delete: DeleteSettings::default(),
+            git: GitSettings::default(),
+            search: SearchSettings::default(),
+            history: HistorySettings::default(),
+            session: SessionSettings::default(),
             theme: ThemeSettings::default(),
             keybindings: BTreeMap::new(),
             actions: Vec::new(),
@@ -135,6 +145,58 @@ impl Default for DeleteSettings {
     fn default() -> Self {
         Self { use_trash: true }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchSettings {
+    /// Search engine: "builtin" or "ripgrep" (falls back to builtin).
+    pub engine: String,
+    /// Treat content-search queries as regular expressions by default.
+    pub regex: bool,
+    /// Maximum number of hits returned per search.
+    pub max_hits: usize,
+    /// Maximum bytes read from any single file.
+    pub max_file_bytes: usize,
+    /// Maximum number of files inspected per search.
+    pub max_files: usize,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            engine: "builtin".to_string(),
+            regex: false,
+            max_hits: 1000,
+            max_file_bytes: 1024 * 1024,
+            max_files: 20_000,
+        }
+    }
+}
+
+/// Optional persistent journal settings.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistorySettings {
+    /// Persist the undo journal to the user state directory across runs.
+    pub persist_journal: bool,
+}
+
+/// Optional session persistence settings.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionSettings {
+    /// Restore the saved session on startup (same as `--restore`).
+    pub restore: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct GitSettings {
+    /// Show compact git status badges next to entries.
+    pub show_status: bool,
+    /// Allow the selected file preview to switch to a git diff.
+    pub diff_preview: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -275,9 +337,9 @@ impl Config {
 
     /// Validates bounds, sort key, theme, keybindings, and handlers.
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != CONFIG_VERSION {
+        if !(1..=CONFIG_VERSION).contains(&self.version) {
             return Err(format!(
-                "unsupported config version {} (this build supports version {CONFIG_VERSION})",
+                "unsupported config version {} (this build supports versions 1–{CONFIG_VERSION})",
                 self.version
             ));
         }
@@ -318,6 +380,30 @@ impl Config {
             .is_some_and(|editor| editor.trim().is_empty())
         {
             return Err("editor must not be an empty string".to_string());
+        }
+        crate::fs::content_search::SearchEngine::parse(&self.search.engine)?;
+        if !(1..=crate::fs::content_search::MAX_SEARCH_HITS).contains(&self.search.max_hits) {
+            return Err(format!(
+                "search.max_hits = {} is out of range (expected 1–{})",
+                self.search.max_hits,
+                crate::fs::content_search::MAX_SEARCH_HITS
+            ));
+        }
+        if self.search.max_file_bytes == 0
+            || self.search.max_file_bytes > crate::fs::content_search::MAX_SEARCH_FILE_BYTES
+        {
+            return Err(format!(
+                "search.max_file_bytes = {} is out of range (expected 1–{})",
+                self.search.max_file_bytes,
+                crate::fs::content_search::MAX_SEARCH_FILE_BYTES
+            ));
+        }
+        if !(1..=crate::fs::content_search::MAX_SEARCH_FILES).contains(&self.search.max_files) {
+            return Err(format!(
+                "search.max_files = {} is out of range (expected 1–{})",
+                self.search.max_files,
+                crate::fs::content_search::MAX_SEARCH_FILES
+            ));
         }
         self.sort_config()?;
         self.theme()?;
@@ -587,6 +673,23 @@ pdf_cache_pages = 4
 [delete]
 use_trash = true
 
+[git]
+show_status = false   # git status badges (M/A/?/!)
+diff_preview = false  # allow diff preview for modified files
+
+[search]
+engine = "builtin"    # builtin | ripgrep
+regex = false         # treat queries as regex (or prefix with re:)
+max_hits = 1000
+max_file_bytes = 1048576
+max_files = 20000
+
+[history]
+persist_journal = false  # persist undo journal to $XDG_STATE_HOME/kuro/journal
+
+[session]
+restore = false       # restore tabs/history from $XDG_STATE_HOME/kuro/session.toml
+
 [theme]
 name = "default"    # default | light | high-contrast | solarized
 depth = "auto"      # auto | truecolor | 256 | 16
@@ -602,7 +705,7 @@ depth = "auto"      # auto | truecolor | 256 | 16
 # Handler registry: first matching rule wins. Use either `viewer` (internal)
 # or `command` (argv array without shell, or string with shell = true).
 # Internal viewers: image, pager, hex, archive, pdf, metadata, editor.
-# Placeholders: {{path}}, {{dir}}, {{name}}, {{selected}}.
+# Placeholders: {{path}}, {{dir}}, {{name}}, {{selected}}, {{paths}}, {{paths0}}.
 #
 # [[handlers]]
 # glob = "*.log"
@@ -841,10 +944,13 @@ pub enum ActionId {
     NextMatch,
     PreviousMatch,
     Search,
+    ContentSearch,
     HexView,
     Help,
     Command,
     JumpHome,
+    JumpRoot,
+    ToggleDiff,
     NewTab,
     CloseTab,
     NextTab,
@@ -860,6 +966,8 @@ pub enum ActionId {
     ToggleMouse,
     PreviewScrollDown,
     PreviewScrollUp,
+    PreviewPageNext,
+    PreviewPagePrevious,
     /// Index into configured custom actions.
     Custom(usize),
 }
@@ -896,10 +1004,13 @@ impl ActionId {
             Self::NextMatch,
             Self::PreviousMatch,
             Self::Search,
+            Self::ContentSearch,
             Self::HexView,
             Self::Help,
             Self::Command,
             Self::JumpHome,
+            Self::JumpRoot,
+            Self::ToggleDiff,
             Self::NewTab,
             Self::CloseTab,
             Self::NextTab,
@@ -915,6 +1026,8 @@ impl ActionId {
             Self::ToggleMouse,
             Self::PreviewScrollDown,
             Self::PreviewScrollUp,
+            Self::PreviewPageNext,
+            Self::PreviewPagePrevious,
             Self::Cancel,
             Self::Quit,
         ]
@@ -954,10 +1067,13 @@ impl ActionId {
             Self::NextMatch => "next_match",
             Self::PreviousMatch => "previous_match",
             Self::Search => "search",
+            Self::ContentSearch => "content_search",
             Self::HexView => "hex_view",
             Self::Help => "help",
             Self::Command => "command",
             Self::JumpHome => "jump_home",
+            Self::JumpRoot => "jump_root",
+            Self::ToggleDiff => "toggle_diff",
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
             Self::NextTab => "next_tab",
@@ -973,6 +1089,8 @@ impl ActionId {
             Self::ToggleMouse => "toggle_mouse",
             Self::PreviewScrollDown => "preview_scroll_down",
             Self::PreviewScrollUp => "preview_scroll_up",
+            Self::PreviewPageNext => "preview_page_next",
+            Self::PreviewPagePrevious => "preview_page_previous",
         }
     }
 
@@ -986,6 +1104,7 @@ impl ActionId {
             "delete" => "trash",
             "permanent_delete" => "delete_permanent",
             "find" => "search",
+            "grep" | "content" => "content_search",
             other => other,
         };
         Self::all()
@@ -1029,10 +1148,13 @@ impl ActionId {
             Self::NextMatch => "next filter match",
             Self::PreviousMatch => "previous filter match",
             Self::Search => "recursive filename search",
+            Self::ContentSearch => "recursive content search",
             Self::HexView => "open in hex viewer",
             Self::Help => "keybinding help",
-            Self::Command => "command mode (:cd, :path)",
+            Self::Command => "command mode (:cd, :tabnew, :sort, ...)",
             Self::JumpHome => "jump to home directory",
+            Self::JumpRoot => "jump to project root",
+            Self::ToggleDiff => "toggle git diff preview",
             Self::NewTab => "new tab",
             Self::CloseTab => "close tab",
             Self::NextTab => "next tab",
@@ -1048,6 +1170,8 @@ impl ActionId {
             Self::ToggleMouse => "toggle mouse capture",
             Self::PreviewScrollDown => "scroll preview down",
             Self::PreviewScrollUp => "scroll preview up",
+            Self::PreviewPageNext => "next preview page",
+            Self::PreviewPagePrevious => "previous preview page",
         }
     }
 
@@ -1062,7 +1186,7 @@ impl ActionId {
             Self::EnterOrOpen => &["l", "Right", "Enter"],
             Self::HistoryBack => &["[", "Alt+Left"],
             Self::HistoryForward => &["]", "Alt+Right"],
-            Self::First => &["g"],
+            Self::First => &["Home"],
             Self::Last => &["G"],
             Self::ToggleHidden => &["."],
             Self::NewEntry => &["a"],
@@ -1085,10 +1209,13 @@ impl ActionId {
             Self::NextMatch => &["n"],
             Self::PreviousMatch => &["N"],
             Self::Search => &["f"],
+            Self::ContentSearch => &["g"],
             Self::HexView => &["x"],
             Self::Help => &["?"],
             Self::Command => &[":"],
             Self::JumpHome => &["~"],
+            Self::JumpRoot => &["Alt+r"],
+            Self::ToggleDiff => &["Alt+g"],
             Self::NewTab => &["t"],
             Self::CloseTab => &["w"],
             Self::NextTab => &["Tab"],
@@ -1104,6 +1231,8 @@ impl ActionId {
             Self::ToggleMouse => &["M"],
             Self::PreviewScrollDown => &["Ctrl+d"],
             Self::PreviewScrollUp => &["Ctrl+u"],
+            Self::PreviewPageNext => &["PageDown"],
+            Self::PreviewPagePrevious => &["PageUp"],
         }
     }
 }
@@ -1336,10 +1465,105 @@ pub enum CommandSpec {
     Shell(String),
 }
 
+/// Temporary file holding raw NUL-terminated paths for `{paths0}`.
+/// Created with `0600` permissions and removed automatically on drop.
+#[derive(Debug)]
+pub struct Paths0TempFile {
+    path: PathBuf,
+}
+
+impl Paths0TempFile {
+    pub fn create(paths: &[PathBuf]) -> io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!("kuro-paths0-{pid}-{seq}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    for path in paths {
+                        if let Err(err) = file
+                            .write_all(path.as_os_str().as_bytes())
+                            .and_then(|()| file.write_all(&[0]))
+                        {
+                            drop(file);
+                            let _ = fs::remove_file(&candidate);
+                            return Err(err);
+                        }
+                    }
+                    return Ok(Self { path: candidate });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::other("could not allocate temporary paths0 file"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Paths0TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl CommandSpec {
-    /// Expands placeholders `{path}`, `{dir}`, `{name}`, and `{selected}`.
-    /// Shell templates get shell-quoted values; argv templates get raw values.
+    /// Returns true when the unexpanded template references `{paths0}`.
+    pub fn uses_paths0(&self) -> bool {
+        match self {
+            Self::Argv(argv) => argv.iter().any(|arg| arg.contains("{paths0}")),
+            Self::Shell(command) => command.contains("{paths0}"),
+        }
+    }
+
+    /// Expands placeholders and, when `{paths0}` is referenced, materializes a
+    /// `0600` temporary file containing the raw NUL-terminated paths so child
+    /// processes never receive illegal NUL bytes in `argv`.
+    pub fn prepare(
+        &self,
+        entry: &Path,
+        selected: &[PathBuf],
+        cwd: &Path,
+    ) -> io::Result<(Self, Option<Paths0TempFile>)> {
+        if !self.uses_paths0() {
+            return Ok((self.expand(entry, selected, cwd), None));
+        }
+        let items: Vec<PathBuf> = if selected.is_empty() {
+            vec![entry.to_path_buf()]
+        } else {
+            selected.to_vec()
+        };
+        let file = Paths0TempFile::create(&items)?;
+        let expanded = self.expand_with_paths0_file(entry, selected, cwd, Some(file.path()));
+        Ok((expanded, Some(file)))
+    }
+
+    /// Expands placeholders `{path}`, `{dir}`, `{name}`, `{selected}`,
+    /// `{paths}`, and `{paths0}`. Shell templates get shell-quoted values; argv
+    /// templates get raw values. For `{paths0}` in executed commands, prefer
+    /// [`Self::prepare`] so a temporary NUL-delimited file is supplied.
     pub fn expand(&self, entry: &Path, selected: &[PathBuf], cwd: &Path) -> Self {
+        self.expand_with_paths0_file(entry, selected, cwd, None)
+    }
+
+    /// Expands placeholders with an explicit path substituted for `{paths0}`.
+    pub fn expand_with_paths0_file(
+        &self,
+        entry: &Path,
+        selected: &[PathBuf],
+        cwd: &Path,
+        paths0_file: Option<&Path>,
+    ) -> Self {
         let path = entry.to_string_lossy().into_owned();
         let dir = entry
             .parent()
@@ -1351,38 +1575,48 @@ impl CommandSpec {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
+        let marked: Vec<String> = if selected.is_empty() {
+            vec![path.clone()]
+        } else {
+            selected
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect()
+        };
+        let paths0_raw = paths0_file
+            .map(|file| file.to_string_lossy().into_owned())
+            .unwrap_or_default();
         match self {
             Self::Argv(argv) => {
-                let selected = if selected.is_empty() {
-                    path.clone()
-                } else {
-                    selected
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
+                let selected = marked.join("\n");
+                let paths = marked.join("\n");
+                let paths0 = paths0_raw;
                 Self::Argv(
                     argv.iter()
-                        .map(|arg| expand_placeholders(arg, &path, &dir, &name, &selected))
+                        .map(|arg| {
+                            expand_placeholders(arg, &path, &dir, &name, &selected, &paths, &paths0)
+                        })
                         .collect(),
                 )
             }
             Self::Shell(command) => {
-                let paths: Vec<PathBuf> = if selected.is_empty() {
-                    vec![entry.to_path_buf()]
-                } else {
-                    selected.to_vec()
-                };
-                let selected = paths
+                let quoted = marked
                     .iter()
-                    .map(|path| shell_quote(&path.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    .map(|path| shell_quote(path))
+                    .collect::<Vec<_>>();
+                let selected = quoted.join(" ");
+                let paths = quoted.join("\n");
+                let paths0 = if paths0_raw.is_empty() {
+                    String::new()
+                } else {
+                    shell_quote(&paths0_raw)
+                };
                 let path = shell_quote(&path);
                 let dir = shell_quote(&dir);
                 let name = shell_quote(&name);
-                Self::Shell(expand_placeholders(command, &path, &dir, &name, &selected))
+                Self::Shell(expand_placeholders(
+                    command, &path, &dir, &name, &selected, &paths, &paths0,
+                ))
             }
         }
     }
@@ -1403,15 +1637,18 @@ impl CommandSpec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_placeholders(
     template: &str,
     path: &str,
     dir: &str,
     name: &str,
     selected: &str,
+    paths: &str,
+    paths0: &str,
 ) -> String {
     // Single pass: values inserted for one placeholder are never re-expanded,
-    // even if a file name literally contains `{dir}` or `{selected}`.
+    // even if a file name literally contains `{dir}`, `{paths}`, or `{selected}`.
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(index) = rest.find('{') {
@@ -1423,6 +1660,10 @@ fn expand_placeholders(
             Some((dir, value))
         } else if let Some(value) = tail.strip_prefix("{name}") {
             Some((name, value))
+        } else if let Some(value) = tail.strip_prefix("{paths0}") {
+            Some((paths0, value))
+        } else if let Some(value) = tail.strip_prefix("{paths}") {
+            Some((paths, value))
         } else {
             tail.strip_prefix("{selected}")
                 .map(|value| (selected, value))
@@ -1962,14 +2203,22 @@ mod tests {
             PathBuf::from("/tmp/my file.txt"),
             PathBuf::from("/tmp/other.txt"),
         ];
+        let paths0_file = Path::new("/tmp/kuro-paths0-test");
         let argv = CommandSpec::Argv(vec![
             "tool".to_string(),
             "{path}".to_string(),
             "{dir}".to_string(),
             "{name}".to_string(),
             "{selected}".to_string(),
+            "{paths}".to_string(),
+            "{paths0}".to_string(),
         ])
-        .expand(Path::new("/tmp/my file.txt"), &selected, Path::new("/tmp"));
+        .expand_with_paths0_file(
+            Path::new("/tmp/my file.txt"),
+            &selected,
+            Path::new("/tmp"),
+            Some(paths0_file),
+        );
         assert_eq!(
             argv,
             CommandSpec::Argv(vec![
@@ -1978,20 +2227,53 @@ mod tests {
                 "/tmp".to_string(),
                 "my file.txt".to_string(),
                 "/tmp/my file.txt\n/tmp/other.txt".to_string(),
+                "/tmp/my file.txt\n/tmp/other.txt".to_string(),
+                "/tmp/kuro-paths0-test".to_string(),
             ])
         );
 
-        let shell = CommandSpec::Shell("cat {path} {selected}".to_string()).expand(
-            Path::new("/tmp/my file.txt"),
-            &selected,
-            Path::new("/tmp"),
-        );
+        let shell = CommandSpec::Shell("cat {path} {selected} {paths} {paths0}".to_string())
+            .expand_with_paths0_file(
+                Path::new("/tmp/my file.txt"),
+                &selected,
+                Path::new("/tmp"),
+                Some(paths0_file),
+            );
         assert_eq!(
             shell,
             CommandSpec::Shell(
-                "cat '/tmp/my file.txt' '/tmp/my file.txt' '/tmp/other.txt'".to_string()
+                "cat '/tmp/my file.txt' '/tmp/my file.txt' '/tmp/other.txt' '/tmp/my file.txt'\n'/tmp/other.txt' '/tmp/kuro-paths0-test'".to_string()
             )
         );
+    }
+
+    #[test]
+    fn prepare_paths0_creates_nul_file_runs_cleanly_and_cleans_up() {
+        let selected = vec![
+            PathBuf::from("/tmp/a b.txt"),
+            PathBuf::from("/tmp/quote'name\nline.txt"),
+        ];
+        let spec = CommandSpec::Shell("cat {paths0}".to_string());
+        let (expanded, temp) = spec
+            .prepare(&selected[0], &selected, Path::new("/tmp"))
+            .unwrap();
+        let temp = temp.expect("paths0 should materialize temp file");
+        let temp_path = temp.path().to_path_buf();
+        let raw = fs::read(&temp_path).unwrap();
+        assert_eq!(raw, b"/tmp/a b.txt\0/tmp/quote'name\nline.txt\0".as_slice());
+        let CommandSpec::Shell(line) = expanded else {
+            panic!("expected shell spec");
+        };
+        assert!(!line.contains('\0'));
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&line)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, raw);
+        drop(temp);
+        assert!(!temp_path.exists());
     }
 
     #[test]
@@ -2015,6 +2297,42 @@ mod tests {
         assert_eq!(
             line,
             "cat '/tmp/{dir}'\\'';rm -rf #$(id)\nname.txt'".to_string()
+        );
+
+        let hostile_paths = vec![
+            PathBuf::from("/tmp/{paths}'; echo no.txt"),
+            PathBuf::from("/tmp/space name.txt"),
+        ];
+        let paths0_file = Path::new("/tmp/kuro-paths0-hostile");
+        let argv = CommandSpec::Argv(vec![
+            "tool".to_string(),
+            "{paths}".to_string(),
+            "{paths0}".to_string(),
+        ])
+        .expand_with_paths0_file(
+            &hostile_paths[0],
+            &hostile_paths,
+            Path::new("/tmp"),
+            Some(paths0_file),
+        );
+        assert_eq!(
+            argv,
+            CommandSpec::Argv(vec![
+                "tool".to_string(),
+                "/tmp/{paths}'; echo no.txt\n/tmp/space name.txt".to_string(),
+                "/tmp/kuro-paths0-hostile".to_string(),
+            ])
+        );
+        let shell = CommandSpec::Shell("tool {paths}".to_string()).expand(
+            &hostile_paths[0],
+            &hostile_paths,
+            Path::new("/tmp"),
+        );
+        assert_eq!(
+            shell,
+            CommandSpec::Shell(
+                "tool '/tmp/{paths}'\\''; echo no.txt'\n'/tmp/space name.txt'".to_string()
+            )
         );
     }
 

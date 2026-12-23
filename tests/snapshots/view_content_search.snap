@@ -1,0 +1,16 @@
+ Content needle in /project 2 hit(s)
+> ● notes.txt:2:3    needle here
+    alpha/nested.txt:7:1  needle in nested file
+
+
+
+
+
+
+ Context: notes.txt
+    1 │ alpha
+    2 │   needle here
+    3 │ beta
+    4 │ gamma
+
+ 1/2 · 2 hit(s) · Space mark · n/N next · Enter open:line · Esc cancel

@@ -743,6 +743,7 @@ mod tests {
             &file_entry,
             &PreviewContext {
                 image_size: Size::new(20, 10),
+                pdf_page: 0,
             },
         );
         match content {

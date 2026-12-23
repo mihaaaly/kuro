@@ -43,9 +43,28 @@ Use this checklist for release smoke testing on real terminal emulators.
 - [ ] Read-only directory, broken/cyclic symlinks, FIFO/socket: non-fatal errors, no preview hangs
 - [ ] External filesystem change refreshes listing and invalidates preview
 
+## v0.2 features
+
+- [ ] Command mode `:`: `:cd`, `:tabnew`, `:mkdir`, `:touch`, `:sort`, `:filter`, `:theme`,
+  `:open`, `:select`, `:root`, `:trash list`, `:shell`, `:q`; Tab completion and history
+- [ ] Git badges in listings, `Alt+r` project-root jump, and `Alt+g` diff preview
+- [ ] Content search `g`: built-in and `rg` engines, `re:` regex, hit navigation, Enter
+  opens at line in editor/pager, Esc cancels, marks apply to hit files
+- [ ] `:trash list`: view entries, restore with skip/rename/overwrite conflicts, refresh
+- [ ] Persisted undo journal survives restart with `[history] persist_journal = true`
+- [ ] Session restore via `--restore` or `[session] restore = true`: tabs, selection,
+  history, sort, theme override, command history; marks/clipboard are not restored;
+  missing directories are skipped with a status message
+- [ ] Filesystem watcher debounce coalesces bursty writes without preview flicker
+- [ ] PDF preview pane steps pages with `PageDown`/`PageUp`; `pdftotext` fallback
+  pages are cached and still bounded
+- [ ] Neighbor preview prefetch keeps queue bounds and idle CPU near zero
+
 ## Configuration, keymaps, handlers
 
 - [ ] Invalid config shows readable status error and starts with defaults
+- [ ] Version 1 config still loads; version 2 accepts new keys and `--write-config`
+  emits a complete documented v2 config
 - [ ] `--write-config` then edit: themes (`default`, `light`, `high-contrast`, `solarized`), color depths (auto/truecolor/256/16)
 - [ ] Remapped keybindings reflected in `?` help; conflicting bindings rejected
 - [ ] Handler rule precedence; invalid/GUI opener command rejected

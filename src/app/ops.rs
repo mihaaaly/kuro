@@ -3,12 +3,16 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::config::CommandSpec;
+use crate::fs::FileEntry;
+use crate::fs::content_search::{ContentSearchOptions, SearchEngine};
 use crate::fs::op_worker::{JournalOp, OpEvent, OpKind, OpResult};
 use crate::fs::ops::OpProgress;
 use crate::fs::rename::plan_batch_rename;
 use crate::ui::modal::{InputPurpose, ModalState, SymlinkFocus};
-use crate::viewer::{SearchPanelState, View};
+use crate::viewer::{ContentSearchPanelState, SearchPanelState, TrashViewState, View};
 
+use super::command::{self, Command};
 use super::{Action, ActiveOperation, AppState, Clipboard, PendingIntent, PendingOp};
 
 impl AppState {
@@ -162,7 +166,12 @@ impl AppState {
             self.tab_mut().status_error = None;
         }
 
+        self.save_persisted_journal();
+
         if result.reload {
+            if matches!(self.views.last(), Some(View::Trash(_))) {
+                self.refresh_trash_view();
+            }
             self.reload_after_change(result.select_name.as_deref());
         }
     }
@@ -418,14 +427,16 @@ impl AppState {
         self.start_operation(kind, PendingIntent::Paste);
     }
 
-    pub(super) fn submit_input(&mut self, purpose: InputPurpose, raw_value: &str) {
+    pub(super) fn submit_input(&mut self, purpose: InputPurpose, raw_value: &str) -> Action {
         let value = raw_value.trim();
         if value.is_empty() {
             match purpose {
-                InputPurpose::Command | InputPurpose::SearchQuery => return,
+                InputPurpose::Command
+                | InputPurpose::SearchQuery
+                | InputPurpose::ContentSearchQuery => return Action::Continue,
                 _ => {
                     self.tab_mut().status_error = Some("Name cannot be empty".to_string());
-                    return;
+                    return Action::Continue;
                 }
             }
         }
@@ -437,7 +448,7 @@ impl AppState {
                 };
                 if name.is_empty() || name.contains('/') {
                     self.tab_mut().status_error = Some(format!("Invalid name: {raw_value}"));
-                    return;
+                    return Action::Continue;
                 }
                 let target = self.tab().cwd.join(name);
                 self.start_operation(
@@ -451,10 +462,10 @@ impl AppState {
             InputPurpose::Rename { target, old_name } => {
                 if value.contains('/') {
                     self.tab_mut().status_error = Some(format!("Invalid name: {raw_value}"));
-                    return;
+                    return Action::Continue;
                 }
                 if value == old_name {
-                    return;
+                    return Action::Continue;
                 }
                 let dest = target
                     .parent()
@@ -468,46 +479,291 @@ impl AppState {
                     PendingIntent::Normal,
                 );
             }
-            InputPurpose::Command => self.submit_command(value),
+            InputPurpose::Command => return self.submit_command(value),
             InputPurpose::SearchQuery => {
                 let root = self.tab().cwd.clone();
                 let query = value.to_string();
                 let Some(worker) = self.search_worker.as_ref() else {
-                    return;
+                    return Action::Continue;
                 };
                 let generation = worker.request(&root, &query);
                 let state = SearchPanelState::new(root, query, generation);
                 self.push_view(View::Search(state));
             }
+            InputPurpose::ContentSearchQuery => {
+                let root = self.tab().cwd.clone();
+                let query = value.to_string();
+                let options = ContentSearchOptions {
+                    engine: SearchEngine::parse(&self.config.search.engine)
+                        .unwrap_or(SearchEngine::Builtin),
+                    regex: self.config.search.regex,
+                    show_hidden: self.tab().show_hidden,
+                    max_hits: self.config.search.max_hits,
+                    max_file_bytes: self.config.search.max_file_bytes,
+                    max_files: self.config.search.max_files,
+                };
+                let Some(worker) = self.content_search_worker.as_ref() else {
+                    return Action::Continue;
+                };
+                let generation = worker.request(&root, &query, options);
+                let state = ContentSearchPanelState::new(root, query, generation);
+                self.push_view(View::ContentSearch(state));
+            }
+        }
+        Action::Continue
+    }
+
+    fn submit_command(&mut self, value: &str) -> Action {
+        let value = value.trim();
+        if value.is_empty() {
+            return Action::Continue;
+        }
+        let command = match command::parse(value) {
+            Ok(command) => command,
+            Err(message) => {
+                if !message.is_empty() {
+                    self.tab_mut().status_error = Some(message);
+                }
+                return Action::Continue;
+            }
+        };
+        self.tab_mut().status_error = None;
+        self.dispatch_command(command)
+    }
+
+    fn dispatch_command(&mut self, command: Command) -> Action {
+        match command {
+            Command::Cd { path } => {
+                let Some(path) = path else {
+                    let cwd = self.tab().cwd.display().to_string();
+                    self.tab_mut().status_error = Some(format!("cwd: {cwd}"));
+                    return Action::Continue;
+                };
+                let target = self.resolve_command_path(&path);
+                self.load_dir(target, None);
+            }
+            Command::TabNew { path } => self.new_tab_at(path),
+            Command::Mkdir { name } => {
+                let target = self.resolve_command_path(&name);
+                self.start_operation(
+                    OpKind::Create {
+                        path: target,
+                        is_dir: true,
+                    },
+                    PendingIntent::Normal,
+                );
+            }
+            Command::Touch { name } => {
+                let target = self.resolve_command_path(&name);
+                self.start_operation(OpKind::Touch { path: target }, PendingIntent::Normal);
+            }
+            Command::Sort { key, reverse } => {
+                self.sort.key = key;
+                self.sort.reverse = reverse;
+                self.apply_sorting();
+                self.status_message = Some(format!("Sort: {}", self.sort.label()));
+            }
+            Command::Filter { pattern } => {
+                self.apply_filter_command(pattern);
+            }
+            Command::Theme { name } => {
+                let depth = match crate::ui::theme::ColorDepth::parse(&self.config.theme.depth) {
+                    Ok(depth) => depth,
+                    Err(message) => {
+                        self.tab_mut().status_error = Some(message);
+                        return Action::Continue;
+                    }
+                };
+                match crate::ui::theme::built_in(&name, depth, &self.config.theme.colors) {
+                    Ok(theme) => {
+                        self.theme = theme;
+                        self.config.theme.name = name.clone();
+                        self.theme_override = Some(name.clone());
+                        self.status_message = Some(format!("Theme: {name}"));
+                    }
+                    Err(message) => {
+                        self.tab_mut().status_error = Some(message);
+                        self.status_message = None;
+                    }
+                }
+            }
+            Command::Open { path } => {
+                return self.command_open(&path);
+            }
+            Command::Select { path } => {
+                self.command_select(&path);
+            }
+            Command::Root => self.jump_to_project_root(),
+            Command::TrashList => self.open_trash_view(),
+            Command::Shell { command } => {
+                return Action::RunCommand(CommandSpec::Shell(command));
+            }
+            Command::Quit => return Action::Quit,
+        }
+        Action::Continue
+    }
+
+    pub(super) fn open_trash_view(&mut self) {
+        let root = match self
+            .trash_root
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(crate::fs::trash::default_trash_root)
+        {
+            Ok(root) => root,
+            Err(err) => {
+                self.tab_mut().status_error = Some(err.to_string());
+                self.status_message = None;
+                return;
+            }
+        };
+        match crate::fs::trash::list_trash(&root) {
+            Ok(entries) => {
+                self.tab_mut().status_error = None;
+                let count = entries.len();
+                self.push_view(View::Trash(TrashViewState::new(root, entries)));
+                self.status_message = Some(format!("Trash: {count} item(s)"));
+            }
+            Err(err) => {
+                self.tab_mut().status_error = Some(format!("{}: {err}", root.display()));
+                self.status_message = None;
+            }
         }
     }
 
-    fn submit_command(&mut self, value: &str) {
-        let mut parts = value.split_whitespace();
-        let Some(command) = parts.next() else {
+    pub(super) fn refresh_trash_view(&mut self) {
+        let Some(View::Trash(state)) = self.views.last() else {
             return;
         };
-        let rest = parts.collect::<Vec<_>>().join(" ");
-        match command {
-            "cd" | "path" => {
-                if rest.is_empty() {
-                    let cwd = self.tab().cwd.display().to_string();
-                    self.tab_mut().status_error = Some(format!("cwd: {cwd}"));
-                    return;
+        let root = state.root.clone();
+        let selected = state.selected;
+        match crate::fs::trash::list_trash(&root) {
+            Ok(entries) => {
+                if let Some(View::Trash(state)) = self.views.last_mut() {
+                    state.entries = entries;
+                    state.selected = selected;
+                    state.error = None;
+                    state.clamp_selection();
                 }
-                let expanded = expand_tilde(&rest);
-                let target = if Path::new(&expanded).is_absolute() {
-                    PathBuf::from(expanded)
+            }
+            Err(err) => {
+                if let Some(View::Trash(state)) = self.views.last_mut() {
+                    state.error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    pub(super) fn jump_to_project_root(&mut self) {
+        let cwd = self.tab().cwd.clone();
+        match crate::fs::git::project_root(&cwd) {
+            Some(root) => {
+                if crate::fs::lexical_normalize(&cwd) == crate::fs::lexical_normalize(&root) {
+                    self.tab_mut().status_error = None;
+                    self.status_message =
+                        Some(format!("Already at project root: {}", root.display()));
                 } else {
-                    self.tab().cwd.join(expanded)
-                };
+                    self.load_dir(root, None);
+                }
+            }
+            None => {
+                self.tab_mut().status_error =
+                    Some(format!("No project root found from {}", cwd.display()));
+                self.status_message = None;
+            }
+        }
+    }
+
+    pub(super) fn resolve_command_path(&self, raw: &str) -> PathBuf {
+        let expanded = expand_tilde(raw.trim());
+        let path = Path::new(&expanded);
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.tab().cwd.join(path)
+        };
+        crate::fs::lexical_normalize(&joined)
+    }
+
+    fn apply_filter_command(&mut self, pattern: Option<String>) {
+        let value = pattern.unwrap_or_default();
+        {
+            let tab = self.tab_mut();
+            tab.filter = if value.is_empty() {
+                None
+            } else {
+                Some(value.clone())
+            };
+            tab.filter_input = Some(value);
+        }
+        self.rebuild_filtered_preserve();
+    }
+
+    fn command_open(&mut self, raw: &str) -> Action {
+        let target = self.resolve_command_path(raw);
+        match std::fs::metadata(&target) {
+            Ok(meta) if meta.is_dir() => {
                 self.load_dir(target, None);
+                Action::Continue
             }
-            _ => {
-                self.tab_mut().status_error = Some(format!(
-                    "Unknown command ':{command}' (try :cd <path> or :path <path>)"
-                ));
+            Ok(_) => match crate::fs::entry_for_path(&target) {
+                Ok(entry) if entry.is_dir => {
+                    let path = entry.path;
+                    self.load_dir(path, None);
+                    Action::Continue
+                }
+                Ok(entry) => self.enter_file(&entry),
+                Err(err) => {
+                    self.tab_mut().status_error = Some(format!("{}: {err}", target.display()));
+                    Action::Continue
+                }
+            },
+            Err(err) => {
+                self.tab_mut().status_error = Some(format!("{}: {err}", target.display()));
+                Action::Continue
             }
+        }
+    }
+
+    fn command_select(&mut self, raw: &str) {
+        let resolved = crate::fs::lexical_normalize(&self.resolve_command_path(raw));
+        let raw_name = raw.trim().to_string();
+        let in_visible = {
+            let tab = self.tab();
+            tab.entries
+                .iter()
+                .position(|entry| entry_matches(entry, &resolved, &raw_name))
+        };
+        if let Some(index) = in_visible {
+            self.tab_mut().selected = index;
+            self.update_range_marks();
+            self.request_preview();
+            return;
+        }
+        let all_index = {
+            let tab = self.tab();
+            tab.all_entries
+                .iter()
+                .position(|entry| entry_matches(entry, &resolved, &raw_name))
+        };
+        if let Some(all_index) = all_index {
+            {
+                let tab = self.tab_mut();
+                tab.filter = None;
+                tab.filter_input = None;
+                tab.rebuild_filtered();
+                let index = tab
+                    .entries
+                    .iter()
+                    .position(|entry| entry_matches(entry, &resolved, &raw_name))
+                    .unwrap_or(all_index.min(tab.entries.len().saturating_sub(1)));
+                tab.selected = index;
+            }
+            self.update_range_marks();
+            self.request_preview();
+        } else {
+            self.tab_mut().status_error =
+                Some(format!("No such entry in current directory: {raw_name}"));
         }
     }
 
@@ -534,6 +790,10 @@ impl AppState {
         };
         self.start_operation(kind, PendingIntent::Normal);
     }
+}
+
+fn entry_matches(entry: &FileEntry, resolved: &Path, raw_name: &str) -> bool {
+    entry.name == raw_name || crate::fs::lexical_normalize(&entry.path) == resolved
 }
 
 pub(super) fn expand_tilde(value: &str) -> String {

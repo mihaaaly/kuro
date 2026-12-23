@@ -141,6 +141,9 @@ pub enum OpKind {
     Duplicate {
         paths: Vec<PathBuf>,
     },
+    RestoreTrash {
+        moves: Vec<TrashMove>,
+    },
     ApplyJournal {
         entries: Vec<JournalEntry>,
         undo: bool,
@@ -167,6 +170,7 @@ impl OpKind {
             Self::Symlink { .. } => "symlink",
             Self::Touch { .. } => "touch",
             Self::Duplicate { .. } => "duplicate",
+            Self::RestoreTrash { .. } => "restore trash",
             Self::ApplyJournal { undo, .. } => {
                 if *undo {
                     "undo"
@@ -595,6 +599,7 @@ fn run_operation(kind: &OpKind, ctx: &mut Ctx) -> OpResult {
         OpKind::Symlink { target, link } => run_symlink(target, link),
         OpKind::Touch { path } => run_touch(path),
         OpKind::Duplicate { paths } => run_duplicate(ctx, paths),
+        OpKind::RestoreTrash { moves } => run_restore_trash(ctx, moves),
         OpKind::ApplyJournal { entries, undo } => run_journal(ctx, entries, *undo),
     }
 }
@@ -1124,6 +1129,79 @@ fn run_duplicate(ctx: &mut Ctx, paths: &[PathBuf]) -> OpResult {
         message: Some(summary),
         select_name,
         reload: completed > 0 || !errors.is_empty(),
+    }
+}
+
+fn run_restore_trash(ctx: &mut Ctx, moves: &[TrashMove]) -> OpResult {
+    if moves.is_empty() {
+        return error_result("nothing to restore");
+    }
+    ctx.progress.entries_total = moves.len() as u64;
+    let mut completed = 0usize;
+    let mut skipped = 0usize;
+    let mut renamed = 0usize;
+    let mut errors = Vec::new();
+    let mut cancelled = false;
+    for entry in moves {
+        if ctx.cancelled() {
+            cancelled = true;
+            break;
+        }
+        let mut record = entry.clone();
+        if fs::symlink_metadata(&record.original).is_ok() {
+            match ctx.resolve_conflict(&record.trashed, &record.original) {
+                Ok(Policy::Skip) => {
+                    skipped += 1;
+                    ctx.progress.entries_done += 1;
+                    ctx.report_progress(false);
+                    continue;
+                }
+                Ok(Policy::Overwrite) => {
+                    if let Err(err) = ops::delete(&record.original) {
+                        errors.push(format!("{}: {err}", record.original.display()));
+                        continue;
+                    }
+                }
+                Ok(Policy::Rename) => {
+                    record.original = ops::unique_destination(&record.original);
+                    renamed += 1;
+                }
+                Err(_) => {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+        match trash::restore_from_trash(&record) {
+            Ok(()) => {
+                completed += 1;
+                ctx.progress.entries_done += 1;
+                ctx.report_progress(false);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                cancelled = true;
+                break;
+            }
+            Err(err) => errors.push(format!("{}: {err}", record.original.display())),
+        }
+    }
+    let mut summary = format!("Restored {completed} item(s)");
+    if renamed > 0 {
+        summary.push_str(&format!(", {renamed} renamed"));
+    }
+    if skipped > 0 {
+        summary.push_str(&format!(", {skipped} skipped"));
+    }
+    if cancelled {
+        summary.push_str(" (cancelled)");
+    }
+    OpResult {
+        journal: None,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
+        cancelled,
+        message: Some(summary),
+        select_name: None,
+        reload: completed > 0 || skipped > 0 || !errors.is_empty(),
     }
 }
 

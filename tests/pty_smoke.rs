@@ -280,9 +280,143 @@ fn pty_startup_latency_is_bounded() {
     assert!(session.wait_exit(TIMEOUT).success());
 }
 
+#[test]
+fn pty_content_search_opens_hit_and_cancels_with_escape() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir_all(work.join("sub")).unwrap();
+    let mut body = String::from("line one\nline two\n");
+    body.push_str("needle target line\n");
+    for line in 4..=12 {
+        body.push_str(&format!("line {line}\n"));
+    }
+    fs::write(work.join("sub/needle.txt"), body).unwrap();
+    fs::write(work.join("notes.txt"), b"alpha\nbeta\n").unwrap();
+    let config = write_config(tmp.path(), "");
+    let mut session = PtySession::spawn_kuro(&config, &work, &[], 100, 30);
+    session.wait_for_screen("notes.txt", TIMEOUT);
+
+    session.send_key("g");
+    session.wait_for_screen("Content search", TIMEOUT);
+    session.send_text("needle");
+    session.send_key("Enter");
+    let screen = session.wait_for(TIMEOUT, |screen, _| {
+        screen.contains("sub/needle.txt:3:1") && screen.contains("needle target line")
+    });
+    assert!(screen.contains("Esc cancel"), "screen: {screen}");
+
+    session.send_key("Enter");
+    // The pager status bar is identifiable by its horizontal-scroll hint.
+    let screen = session.wait_for(TIMEOUT, |screen, _| {
+        screen.contains("h/l horiz") && screen.contains("needle target line")
+    });
+    assert!(screen.contains("needle.txt"), "screen: {screen}");
+
+    session.send_key("Esc");
+    session.wait_for_screen("Space mark", TIMEOUT);
+    session.send_key("Esc");
+    session.wait_for_screen("Current:", TIMEOUT);
+
+    // Start another search and cancel it immediately with Esc.
+    session.send_key("g");
+    session.wait_for_screen("Content search", TIMEOUT);
+    session.send_text("needle");
+    session.send_key("Enter");
+    session.send_key("Esc");
+    let screen = session.wait_for_screen("Current:", TIMEOUT);
+    assert!(
+        screen.contains("notes.txt"),
+        "browse view should be restored after cancel: {screen}"
+    );
+
+    session.send_key("q");
+    let status = session.wait_exit(TIMEOUT);
+    assert!(status.success(), "exit status: {status}");
+    assert!(
+        !session.raw_lossy().contains("panicked"),
+        "content search should not panic"
+    );
+}
+
 fn crate_canonical(path: &Path) -> String {
     fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned()
+}
+
+#[test]
+fn pty_session_saves_and_restores_with_flag_and_config() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir_all(work.join("alpha")).unwrap();
+    fs::write(work.join("alpha").join("nested.txt"), b"nested").unwrap();
+    fs::write(work.join("notes.txt"), b"notes").unwrap();
+    let state = tmp.path().join("state");
+    let env_state = state.to_string_lossy().into_owned();
+    let config = write_config(tmp.path(), "");
+
+    let args = vec![
+        "--config".into(),
+        config.clone().into(),
+        work.clone().into(),
+    ];
+    let mut session = PtySession::spawn(
+        &args,
+        &work,
+        100,
+        30,
+        &[("XDG_STATE_HOME", env_state.as_str())],
+    );
+    session.wait_for_screen("notes.txt", TIMEOUT);
+    session.send_key("Enter");
+    session.wait_for(TIMEOUT, |screen, _| {
+        screen.contains("nested.txt") && screen.lines().any(|line| line.contains("/alpha"))
+    });
+    session.send_key("q");
+    let status = session.wait_exit(TIMEOUT);
+    assert!(status.success(), "exit status: {status}");
+
+    let session_file = state.join("kuro/session.toml");
+    let saved = fs::read_to_string(&session_file).expect("session file should be saved on exit");
+    assert!(saved.contains("version = 1"), "session: {saved}");
+    assert!(saved.contains("alpha"), "session: {saved}");
+
+    let restore_args = vec![
+        "--config".into(),
+        config.clone().into(),
+        "--restore".into(),
+        work.clone().into(),
+    ];
+    let mut restored = PtySession::spawn(
+        &restore_args,
+        &work,
+        100,
+        30,
+        &[("XDG_STATE_HOME", env_state.as_str())],
+    );
+    restored.wait_for(TIMEOUT, |screen, _| {
+        screen.contains("nested.txt") && screen.lines().any(|line| line.contains("/alpha"))
+    });
+    restored.send_key("q");
+    assert!(restored.wait_exit(TIMEOUT).success());
+
+    let config_restore = write_config(tmp.path(), "[session]\nrestore = true\n");
+    let args = vec![
+        "--config".into(),
+        config_restore.into(),
+        work.clone().into(),
+    ];
+    let mut auto = PtySession::spawn(
+        &args,
+        &work,
+        100,
+        30,
+        &[("XDG_STATE_HOME", env_state.as_str())],
+    );
+    auto.wait_for(TIMEOUT, |screen, _| {
+        screen.contains("nested.txt") && screen.lines().any(|line| line.contains("/alpha"))
+    });
+    auto.send_key("q");
+    assert!(auto.wait_exit(TIMEOUT).success());
 }

@@ -157,7 +157,10 @@ impl Previewer for ExternalPreviewer {
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let expanded = self.spec.command.expand(&entry.path, &[], &cwd);
+        let (expanded, _paths0_guard) = match self.spec.command.prepare(&entry.path, &[], &cwd) {
+            Ok(prepared) => prepared,
+            Err(err) => return PreviewContent::Error(format!("{}: {err}", entry.path.display())),
+        };
         let (bytes, truncated) = match run_command_limited(
             &expanded,
             &cwd,
@@ -470,6 +473,7 @@ mod tests {
             &entry,
             &PreviewContext {
                 image_size: Size::new(20, 10),
+                pdf_page: 0,
             },
         ) {
             PreviewContent::Image(image) => assert_eq!(image.path, path),
@@ -506,6 +510,7 @@ mod tests {
             &entry,
             &PreviewContext {
                 image_size: Size::new(20, 10),
+                pdf_page: 0,
             },
             &cancel,
         ) {

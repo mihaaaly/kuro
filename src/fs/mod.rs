@@ -1,6 +1,9 @@
 //! Directory reading, sorting, filtering, and file entry model.
 
+pub mod content_search;
 pub mod dir;
+pub mod git;
+pub mod journal;
 pub mod op_worker;
 pub mod ops;
 pub mod rename;
@@ -83,6 +86,48 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// Builds a `FileEntry` for a single path, following symlinks with the same
+/// bounded traversal rules used for directory listings.
+pub fn entry_for_path(path: &Path) -> io::Result<FileEntry> {
+    let lmeta = fs::symlink_metadata(path)?;
+    let is_symlink = lmeta.file_type().is_symlink();
+    let (is_dir, size, mode, is_special, mtime) = match resolve_metadata(path, &lmeta) {
+        Ok(meta) => {
+            let is_dir = meta.is_dir();
+            let file_type = meta.file_type();
+            let is_special = !file_type.is_file() && !file_type.is_dir();
+            (
+                is_dir,
+                if is_dir { 0 } else { meta.len() },
+                meta.permissions().mode() & 0o7777,
+                is_special,
+                mtime_secs(&meta),
+            )
+        }
+        Err(_) => (
+            false,
+            lmeta.len(),
+            lmeta.permissions().mode() & 0o7777,
+            false,
+            mtime_secs(&lmeta),
+        ),
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(FileEntry {
+        name,
+        path: path.to_path_buf(),
+        is_dir,
+        size,
+        mtime,
+        mode,
+        is_symlink,
+        is_special,
+    })
 }
 
 /// Resolves `path` to an absolute canonical path when possible, falling back

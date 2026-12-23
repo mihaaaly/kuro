@@ -1,13 +1,15 @@
 //! Application state, tabs, navigation history, marks, key dispatch, and
 //! mouse handling.
 
+pub mod command;
 mod modal;
 mod ops;
+mod session;
 #[cfg(test)]
 mod tests;
 mod views;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,7 +20,9 @@ use ratatui::layout::{Rect, Size};
 use crate::config::{
     ActionId, CommandSpec, CompiledAction, Config, ExternalHandlers, HandlerRegistry, KeyMap,
 };
+use crate::fs::content_search::{ContentSearchUpdate, ContentSearchWorker};
 use crate::fs::dir::{DirResult, DirectoryWorker};
+use crate::fs::git::{GitResult, GitStatus, GitWorker};
 use crate::fs::op_worker::{JournalOp, OpEvent, OperationWorker};
 use crate::fs::ops::OpProgress;
 use crate::fs::search::{SearchUpdate, SearchWorker};
@@ -40,10 +44,19 @@ pub enum Action {
     Continue,
     Quit,
     OpenEditor(PathBuf),
+    OpenEditorAt {
+        path: PathBuf,
+        line: usize,
+    },
     RunExecutable(PathBuf),
     SetMouseCapture(bool),
     CopyToClipboard(String),
     RunCommand(CommandSpec),
+    RunCommandWithPaths0 {
+        template: CommandSpec,
+        entry: PathBuf,
+        selected: Vec<PathBuf>,
+    },
 }
 
 /// Pending file operation waiting to be pasted into another directory.
@@ -86,6 +99,21 @@ struct RangeSelect {
     base: HashSet<PathBuf>,
 }
 
+/// Extracts the page count embedded in the PDF preview summary header.
+fn preview_pdf_page_count(content: &PreviewContent) -> Option<u32> {
+    let PreviewContent::Text { lines, .. } = content else {
+        return None;
+    };
+    let first = lines.first()?;
+    let text: String = first
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    let rest = text.split("PDF — ").nth(1)?;
+    rest.split(" page(s)").next()?.trim().parse::<u32>().ok()
+}
+
 /// State that is independent per tab.
 pub struct TabState {
     pub id: u64,
@@ -101,6 +129,10 @@ pub struct TabState {
     pub preview: PreviewContent,
     pub preview_generation: u64,
     pub preview_scroll: u16,
+    /// Zero-based page requested for paged previews (PDF).
+    pub preview_pdf_page: u16,
+    /// Known page count for the selected PDF preview, if reported yet.
+    pub preview_pdf_page_count: Option<u32>,
     pub preview_target: Option<PathBuf>,
     pub preview_kind: FileKind,
     pub preview_mime: Option<String>,
@@ -108,6 +140,12 @@ pub struct TabState {
     pub filter: Option<String>,
     pub filter_input: Option<String>,
     pub marks: HashSet<PathBuf>,
+    /// Latest git status snapshot for `cwd`, keyed by absolute path.
+    pub git_status: HashMap<PathBuf, GitStatus>,
+    /// True once a git status scan has completed for `cwd`.
+    pub git_status_loaded: bool,
+    /// Whether the preview pane prefers a compact git diff while enabled.
+    pub diff_preview: bool,
     /// Selection to apply the first time this tab loads its directory.
     startup_select: Option<String>,
     range: Option<RangeSelect>,
@@ -127,6 +165,8 @@ impl TabState {
             preview: PreviewContent::Empty,
             preview_generation: 0,
             preview_scroll: 0,
+            preview_pdf_page: 0,
+            preview_pdf_page_count: None,
             preview_target: None,
             preview_kind: FileKind::Unsupported,
             preview_mime: None,
@@ -134,6 +174,9 @@ impl TabState {
             filter: None,
             filter_input: None,
             marks: HashSet::new(),
+            git_status: HashMap::new(),
+            git_status_loaded: false,
+            diff_preview: false,
             startup_select: None,
             range: None,
         }
@@ -220,6 +263,12 @@ pub struct ActiveOperation {
     pub cancel_requested: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CommandCompletionCycle {
+    candidates: Vec<String>,
+    index: usize,
+}
+
 #[derive(Debug)]
 struct PendingOp {
     id: u64,
@@ -259,15 +308,20 @@ pub struct AppState {
     pub active_operation: Option<ActiveOperation>,
     trash_root: Option<PathBuf>,
     editor: Option<String>,
+    session_path: Option<PathBuf>,
+    theme_override: Option<String>,
     needs_clear: bool,
     worker: Option<PreviewWorker>,
     archive_worker: Option<ArchiveWorker>,
     dir_worker: Option<DirectoryWorker>,
+    git_worker: Option<GitWorker>,
     search_worker: Option<SearchWorker>,
+    content_search_worker: Option<ContentSearchWorker>,
     op_worker: Option<OperationWorker>,
     pending_op: Option<PendingOp>,
     undo_stack: Vec<JournalOp>,
     redo_stack: Vec<JournalOp>,
+    journal_path: Option<PathBuf>,
     dir_generation: u64,
     pending_dir: Option<PendingDir>,
     startup_generation: Option<u64>,
@@ -276,6 +330,11 @@ pub struct AppState {
     watched_roots: Option<(PathBuf, Option<PathBuf>)>,
     next_tab_id: u64,
     last_click: Option<(Instant, usize)>,
+    command_history: Vec<String>,
+    command_history_index: Option<usize>,
+    command_history_draft: String,
+    command_completion: Option<CommandCompletionCycle>,
+    command_preview_cache: Option<(PathBuf, String, Vec<String>)>,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -305,12 +364,25 @@ impl AppState {
     /// loaded into the active tab; additional targets open in their own tabs
     /// (loaded when first shown).
     pub fn new_with_targets(targets: &[(PathBuf, Option<String>)], config: Config) -> Self {
+        Self::new_with_targets_and_restore(targets, config, false)
+    }
+
+    /// Creates state and optionally forces session restoration (used by the
+    /// `--restore` CLI flag even when `[session] restore` is false).
+    pub fn new_with_targets_and_restore(
+        targets: &[(PathBuf, Option<String>)],
+        config: Config,
+        force_restore: bool,
+    ) -> Self {
         let default_start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let (start, start_select) = targets.first().cloned().unwrap_or((default_start, None));
         let dir_worker = DirectoryWorker::spawn_with_follow_symlinks(config.follow_symlinks);
+        let git_worker = GitWorker::spawn();
         let search_worker = SearchWorker::spawn();
+        let content_search_worker = ContentSearchWorker::spawn();
         let op_worker = OperationWorker::spawn();
         let hidden = config.hidden_files;
+        let diff_preview = config.git.diff_preview;
         let tab_count = config.layout.tabs.clamp(1, 8);
         let mut tabs: Vec<TabState> = (0..tab_count)
             .map(|index| TabState::new(index as u64 + 1, &start, hidden))
@@ -320,6 +392,9 @@ impl AppState {
             let mut tab = TabState::new(id, dir, hidden);
             tab.startup_select = select.clone();
             tabs.push(tab);
+        }
+        for tab in &mut tabs {
+            tab.diff_preview = diff_preview;
         }
         let sort = config.sort_config().unwrap_or_default();
         let custom_actions = config.compiled_actions().unwrap_or_default();
@@ -357,15 +432,20 @@ impl AppState {
             active_operation: None,
             trash_root: None,
             editor: None,
+            session_path: None,
+            theme_override: None,
             needs_clear: false,
             worker: None,
             archive_worker: None,
             dir_worker: Some(dir_worker),
+            git_worker: Some(git_worker),
             search_worker: Some(search_worker),
+            content_search_worker: Some(content_search_worker),
             op_worker: Some(op_worker),
             pending_op: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            journal_path: None,
             dir_generation: 0,
             pending_dir: None,
             startup_generation: None,
@@ -374,9 +454,28 @@ impl AppState {
             watched_roots: None,
             next_tab_id,
             last_click: None,
+            command_history: Vec::new(),
+            command_history_index: None,
+            command_history_draft: String::new(),
+            command_completion: None,
+            command_preview_cache: None,
         };
         let generation = app.request_directory(start, hidden, start_select, 0, hidden);
         app.startup_generation = Some(generation);
+        app.load_persisted_journal();
+        if force_restore || app.config.session.restore {
+            let path = app.resolved_session_path();
+            match path {
+                Ok(path) => {
+                    if let Err(err) = app.restore_session_from_file(&path) {
+                        app.tab_mut().status_error = Some(format!("session: {err}"));
+                    }
+                }
+                Err(err) => {
+                    app.tab_mut().status_error = Some(format!("session: {err}"));
+                }
+            }
+        }
         app
     }
 
@@ -409,9 +508,23 @@ impl AppState {
             .map(|worker| worker.results().clone())
     }
 
+    /// Channel on which git status snapshots arrive.
+    pub fn git_results(&self) -> Option<Receiver<GitResult>> {
+        self.git_worker
+            .as_ref()
+            .map(|worker| worker.results().clone())
+    }
+
     /// Channel on which streaming search updates arrive.
     pub fn search_results(&self) -> Option<Receiver<SearchUpdate>> {
         self.search_worker
+            .as_ref()
+            .map(|worker| worker.results().clone())
+    }
+
+    /// Channel on which streaming content-search updates arrive.
+    pub fn content_search_results(&self) -> Option<Receiver<ContentSearchUpdate>> {
+        self.content_search_worker
             .as_ref()
             .map(|worker| worker.results().clone())
     }
@@ -435,6 +548,55 @@ impl AppState {
         self.trash_root = Some(root);
     }
 
+    /// Overrides the persistent journal file path and reloads it when journal
+    /// persistence is enabled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_journal_path(&mut self, path: PathBuf) {
+        self.journal_path = Some(path);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.load_persisted_journal();
+    }
+
+    fn resolved_journal_path(&self) -> Option<PathBuf> {
+        self.journal_path
+            .clone()
+            .or_else(|| crate::state::journal_path().ok())
+    }
+
+    fn load_persisted_journal(&mut self) {
+        if !self.config.history.persist_journal {
+            return;
+        }
+        let Some(path) = self.resolved_journal_path() else {
+            return;
+        };
+        match crate::fs::journal::load_journal(&path) {
+            Ok(ops) => {
+                self.undo_stack = ops;
+                self.redo_stack.clear();
+            }
+            Err(err) => {
+                self.status_message = None;
+                self.tab_mut().status_error = Some(format!("journal: {err}"));
+            }
+        }
+    }
+
+    pub(super) fn save_persisted_journal(&mut self) {
+        if !self.config.history.persist_journal {
+            return;
+        }
+        let Some(path) = self.resolved_journal_path() else {
+            return;
+        };
+        if let Err(err) = crate::fs::journal::save_journal(&path, &self.undo_stack)
+            && self.tab().status_error.is_none()
+        {
+            self.tab_mut().status_error = Some(format!("journal: {err}"));
+        }
+    }
+
     /// Attaches the filesystem watcher and starts watching the current
     /// directory and its parent.
     pub fn attach_fs_watcher(&mut self, watcher: FsWatcher) {
@@ -453,8 +615,14 @@ impl AppState {
         if let Some(mut dir_worker) = self.dir_worker.take() {
             dir_worker.shutdown();
         }
+        if let Some(mut git_worker) = self.git_worker.take() {
+            git_worker.shutdown();
+        }
         if let Some(mut search_worker) = self.search_worker.take() {
             search_worker.shutdown();
+        }
+        if let Some(mut content_search_worker) = self.content_search_worker.take() {
+            content_search_worker.shutdown();
         }
         if let Some(mut op_worker) = self.op_worker.take() {
             op_worker.shutdown();
@@ -535,7 +703,11 @@ impl AppState {
         let content = crate::ui::viewer::content_area(Rect::new(0, 0, width, height));
         if let Some(view) = self.views.last_mut() {
             match view {
-                View::Browse | View::Search(_) | View::Help(_) => {}
+                View::Browse
+                | View::Search(_)
+                | View::ContentSearch(_)
+                | View::Trash(_)
+                | View::Help(_) => {}
                 View::ImageViewer(state) => {
                     let viewport = Size::new(content.width, content.height);
                     if state.viewport != viewport {
@@ -720,8 +892,19 @@ impl AppState {
         });
     }
 
+    fn start_content_search_prompt(&mut self) {
+        self.tab_mut().status_error = None;
+        self.modal = Some(ModalState::Input {
+            purpose: InputPurpose::ContentSearchQuery,
+            value: String::new(),
+        });
+    }
+
     fn start_command(&mut self) {
         self.tab_mut().status_error = None;
+        self.command_history_index = None;
+        self.command_history_draft.clear();
+        self.command_completion = None;
         self.modal = Some(ModalState::Input {
             purpose: InputPurpose::Command,
             value: String::new(),
@@ -741,16 +924,44 @@ impl AppState {
     }
 
     fn new_tab(&mut self) {
+        self.new_tab_at(None);
+    }
+
+    fn new_tab_at(&mut self, path: Option<String>) {
         let (cwd, show_hidden) = {
             let tab = self.tab();
             (tab.cwd.clone(), tab.show_hidden)
         };
+        let (target, select_name) = match path {
+            Some(raw) => {
+                let resolved = self.resolve_command_path(&raw);
+                if !resolved.exists() {
+                    self.tab_mut().status_error =
+                        Some(format!("No such file or directory: {}", resolved.display()));
+                    return;
+                }
+                if resolved.is_file() {
+                    match (resolved.parent(), resolved.file_name()) {
+                        (Some(parent), Some(name)) => (
+                            parent.to_path_buf(),
+                            Some(name.to_string_lossy().into_owned()),
+                        ),
+                        _ => (resolved, None),
+                    }
+                } else {
+                    (resolved, None)
+                }
+            }
+            None => (cwd, None),
+        };
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(TabState::new(id, &cwd, show_hidden));
+        let mut tab = TabState::new(id, &target, show_hidden);
+        tab.diff_preview = self.config.git.diff_preview;
+        self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.needs_clear = true;
-        self.request_directory(cwd, show_hidden, None, 0, show_hidden);
+        self.request_directory(target, show_hidden, select_name, 0, show_hidden);
         self.update_watcher_roots();
     }
 
@@ -976,12 +1187,23 @@ impl AppState {
     fn marked_or_selected_paths(&self) -> Vec<PathBuf> {
         let tab = self.tab();
         if !tab.marks.is_empty() {
-            return tab
+            let visible: HashSet<&PathBuf> =
+                tab.all_entries.iter().map(|entry| &entry.path).collect();
+            let mut paths: Vec<PathBuf> = tab
                 .all_entries
                 .iter()
                 .filter(|entry| tab.marks.contains(&entry.path))
                 .map(|entry| entry.path.clone())
                 .collect();
+            let mut extras: Vec<PathBuf> = tab
+                .marks
+                .iter()
+                .filter(|path| !visible.contains(path))
+                .cloned()
+                .collect();
+            extras.sort();
+            paths.extend(extras);
+            return paths;
         }
         tab.selected()
             .map(|entry| vec![entry.path.clone()])
@@ -1111,10 +1333,13 @@ impl AppState {
                 }
             }
             ActionId::Search => self.start_search_prompt(),
+            ActionId::ContentSearch => self.start_content_search_prompt(),
             ActionId::HexView => self.open_hex_selected(),
             ActionId::Help => self.push_view(View::Help(0)),
             ActionId::Command => self.start_command(),
             ActionId::JumpHome => self.jump_home(),
+            ActionId::JumpRoot => self.jump_to_project_root(),
+            ActionId::ToggleDiff => self.toggle_diff_preview(),
             ActionId::NewTab => self.new_tab(),
             ActionId::CloseTab => self.close_tab(),
             ActionId::NextTab => self.next_tab(),
@@ -1133,9 +1358,56 @@ impl AppState {
             }
             ActionId::PreviewScrollDown => self.scroll_preview(true),
             ActionId::PreviewScrollUp => self.scroll_preview(false),
+            ActionId::PreviewPageNext => self.preview_page_step(true),
+            ActionId::PreviewPagePrevious => self.preview_page_step(false),
             ActionId::Custom(index) => return self.run_custom_action(index),
         }
         Action::Continue
+    }
+
+    pub(super) fn action_for_command(
+        &self,
+        spec: &CommandSpec,
+        entry: PathBuf,
+        selected: Vec<PathBuf>,
+    ) -> Action {
+        if spec.uses_paths0() {
+            return Action::RunCommandWithPaths0 {
+                template: spec.clone(),
+                entry,
+                selected,
+            };
+        }
+        let cwd = self.tab().cwd.clone();
+        Action::RunCommand(spec.expand(&entry, &selected, &cwd))
+    }
+
+    /// Returns cached completion candidates for rendering the command modal
+    /// without running `read_dir` on every draw frame.
+    pub fn command_completions_for_render(&mut self, value: &str) -> &[String] {
+        if let Some(cycle) = &self.command_completion
+            && !cycle.candidates.is_empty()
+        {
+            return &cycle.candidates;
+        }
+        if value.trim().is_empty() {
+            return &[];
+        }
+        let cwd = self.tab().cwd.clone();
+        let cache_hit =
+            self.command_preview_cache
+                .as_ref()
+                .is_some_and(|(cached_cwd, cached_value, _)| {
+                    cached_cwd == &cwd && cached_value == value
+                });
+        if !cache_hit {
+            let candidates = command::complete(value, &cwd);
+            self.command_preview_cache = Some((cwd, value.to_string(), candidates));
+        }
+        self.command_preview_cache
+            .as_ref()
+            .map(|(_, _, candidates)| candidates.as_slice())
+            .unwrap_or(&[])
     }
 
     fn run_custom_action(&mut self, index: usize) -> Action {
@@ -1147,10 +1419,9 @@ impl AppState {
         let entry = self
             .selected_entry()
             .map(|entry| entry.path.clone())
-            .unwrap_or_else(|| cwd.clone());
+            .unwrap_or_else(|| cwd);
         let selected = self.marked_or_selected_paths();
-        let expanded = action.command.expand(&entry, &selected, &cwd);
-        Action::RunCommand(expanded)
+        self.action_for_command(&action.command, entry, selected)
     }
 
     /// Handles mouse input (only delivered when mouse capture is enabled).
@@ -1291,6 +1562,8 @@ impl AppState {
                         tab.filter_input = None;
                         tab.marks.clear();
                         tab.range = None;
+                        tab.git_status.clear();
+                        tab.git_status_loaded = false;
                     }
                     tab.all_entries = listing.entries;
                     tab.parent_entries = listing.parent_entries;
@@ -1333,6 +1606,15 @@ impl AppState {
                     };
                 }
                 if tab_idx == self.active_tab {
+                    if self.config.git.show_status {
+                        if let Some(worker) = self.git_worker.as_ref() {
+                            worker.request(&result.path, result.generation);
+                        }
+                    } else {
+                        let tab = self.tab_mut();
+                        tab.git_status.clear();
+                        tab.git_status_loaded = false;
+                    }
                     self.update_watcher_roots();
                     if self.is_browsing() {
                         self.request_preview_force();
@@ -1356,6 +1638,56 @@ impl AppState {
                     Some(format!("{}: {message}", result.path.display()));
                 true
             }
+        }
+    }
+
+    /// Applies a git status snapshot if it matches the active directory.
+    pub fn apply_git_result(&mut self, result: GitResult) -> bool {
+        if result.generation != self.dir_generation {
+            return false;
+        }
+        if self.pending_dir.is_some() || result.dir != self.tab().cwd {
+            return false;
+        }
+        let previously_modified = self
+            .selected_entry()
+            .and_then(|entry| self.tab().git_status.get(&entry.path).copied());
+        let changed = self.tab().git_status != result.statuses;
+        {
+            let tab = self.tab_mut();
+            tab.git_status = result.statuses;
+            tab.git_status_loaded = true;
+        }
+        if changed && self.config.git.diff_preview && self.tab().diff_preview {
+            let now_modified = self
+                .selected_entry()
+                .and_then(|entry| self.tab().git_status.get(&entry.path).copied());
+            if previously_modified != now_modified && self.is_browsing() {
+                self.request_preview_force();
+            }
+        }
+        true
+    }
+
+    fn toggle_diff_preview(&mut self) {
+        if !self.config.git.diff_preview {
+            self.tab_mut().status_error =
+                Some("Git diff preview is disabled ([git] diff_preview = true)".to_string());
+            self.status_message = None;
+            return;
+        }
+        let enabled = {
+            let tab = self.tab_mut();
+            tab.diff_preview = !tab.diff_preview;
+            tab.status_error = None;
+            tab.diff_preview
+        };
+        self.status_message = Some(format!(
+            "Git diff preview: {}",
+            if enabled { "on" } else { "off" }
+        ));
+        if self.is_browsing() {
+            self.request_preview_force();
         }
     }
 
@@ -1484,13 +1816,46 @@ impl AppState {
 
     fn request_preview_force(&mut self) {
         self.tab_mut().preview_target = None;
+        self.tab_mut().preview_pdf_page = 0;
+        self.tab_mut().preview_pdf_page_count = None;
+        self.request_preview_with_force(true);
+    }
+
+    fn preview_page_step(&mut self, next: bool) {
+        if !self.is_browsing() || self.tab().preview_kind != FileKind::Pdf {
+            return;
+        }
+        let current = self.tab().preview_pdf_page;
+        let page_count = self
+            .tab()
+            .preview_pdf_page_count
+            .or_else(|| preview_pdf_page_count(&self.tab().preview));
+        if let Some(count) = page_count {
+            self.tab_mut().preview_pdf_page_count = Some(count);
+        }
+        let target = if next {
+            if page_count.is_some_and(|count| u32::from(current) + 1 >= count) {
+                return;
+            }
+            let Some(target) = current.checked_add(1) else {
+                return;
+            };
+            target
+        } else {
+            if current == 0 {
+                return;
+            }
+            current - 1
+        };
+        self.tab_mut().preview_pdf_page = target;
         self.request_preview_with_force(true);
     }
 
     fn request_preview_with_force(&mut self, force: bool) {
         let target_entry = self.selected_entry().cloned();
         let target_path = target_entry.as_ref().map(|entry| entry.path.clone());
-        if !force && target_path == self.tab().preview_target {
+        let target_changed = target_path != self.tab().preview_target;
+        if !force && !target_changed {
             return;
         }
         let kind = match &target_entry {
@@ -1501,15 +1866,37 @@ impl AppState {
             let tab = self.tab_mut();
             tab.preview_target = target_path;
             tab.preview_scroll = 0;
+            if target_changed {
+                tab.preview_pdf_page = 0;
+                tab.preview_pdf_page_count = None;
+            }
             tab.preview_kind = kind;
             tab.preview_mime = None;
         }
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
+        let diff_mode = self.config.git.diff_preview
+            && self.tab().diff_preview
+            && target_entry.as_ref().is_some_and(|entry| {
+                if entry.is_dir || entry.is_special {
+                    return false;
+                }
+                let tab = self.tab();
+                match tab.git_status.get(&entry.path) {
+                    Some(GitStatus::Untracked) => false,
+                    None if self.config.git.show_status && tab.git_status_loaded => false,
+                    _ => true,
+                }
+            });
         match target_entry {
             Some(entry) => {
-                let generation = worker.request_with_size(&entry, self.preview_image_size());
+                let generation = worker.request_with_size_diff_page(
+                    &entry,
+                    self.preview_image_size(),
+                    diff_mode,
+                    self.tab().preview_pdf_page,
+                );
                 let tab = self.tab_mut();
                 tab.preview_generation = generation;
                 tab.preview = PreviewContent::Loading;
