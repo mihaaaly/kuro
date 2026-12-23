@@ -267,7 +267,7 @@ checks; and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for performance and resourc
 - [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md) — complete default keymap and remapping
 - [docs/CONFIG.md](docs/CONFIG.md) — configuration reference and examples
 - [docs/PACKAGING.md](docs/PACKAGING.md) — install layouts and release notes
-- [docs/ROADMAP.md](docs/ROADMAP.md) — v0.2.0 development plan
+- [docs/ROADMAP.md](docs/ROADMAP.md) — development roadmap
 - [man/kuro.1](man/kuro.1) — manual page
 - [CHANGELOG.md](CHANGELOG.md) — release history
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution guidelines

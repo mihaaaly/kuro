@@ -18,6 +18,8 @@ jobs:
         include:
           - os: ubuntu-latest
             targets: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-gnu
           - os: macos-latest
             targets: x86_64-apple-darwin aarch64-apple-darwin
     steps:

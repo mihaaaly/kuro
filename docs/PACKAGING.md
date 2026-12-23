@@ -14,7 +14,8 @@ curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scrip
 ```
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds
-`kuro-<target>.tar.gz` archives for Linux x86_64 and macOS (Intel and Apple Silicon)
+`kuro-<target>.tar.gz` archives for Linux (x86_64 and aarch64) and macOS (Intel and
+Apple Silicon)
 and attaches them to the GitHub release.
 
 ## Build and install

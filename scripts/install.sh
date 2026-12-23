@@ -102,20 +102,24 @@ install_binary() {
 
 INSTALLED=0
 
+case "$VERSION" in
+  latest|"")
+    TAG=""
+    ;;
+  v*)
+    TAG="$VERSION"
+    ;;
+  *)
+    TAG="v${VERSION}"
+    ;;
+esac
+
 if [ -n "$TARGET" ]; then
-  case "$VERSION" in
-    latest|"")
-      URL="${BASE_URL}/latest/download/kuro-${TARGET}.tar.gz"
-      ;;
-    *)
-      TAG="$VERSION"
-      case "$TAG" in
-        v*) ;;
-        *) TAG="v${TAG}" ;;
-      esac
-      URL="${BASE_URL}/download/${TAG}/kuro-${TARGET}.tar.gz"
-      ;;
-  esac
+  if [ -z "$TAG" ]; then
+    URL="${BASE_URL}/latest/download/kuro-${TARGET}.tar.gz"
+  else
+    URL="${BASE_URL}/download/${TAG}/kuro-${TARGET}.tar.gz"
+  fi
 
   printf 'Downloading kuro (%s) for %s...\n' "$VERSION" "$TARGET"
   if download "$URL" "$TMP_DIR/kuro.tar.gz" 2>/dev/null; then
@@ -131,8 +135,13 @@ fi
 if [ "$INSTALLED" -eq 0 ]; then
   if command -v cargo >/dev/null 2>&1; then
     printf 'No prebuilt binary available for this platform/release; building from source with cargo...\n'
-    cargo install --locked --git "https://github.com/${REPO}.git" --root "$TMP_DIR/cargo-root" \
-      || die "cargo install failed"
+    if [ -n "$TAG" ]; then
+      cargo install --locked --git "https://github.com/${REPO}.git" --tag "$TAG" \
+        --root "$TMP_DIR/cargo-root" || die "cargo install failed"
+    else
+      cargo install --locked --git "https://github.com/${REPO}.git" \
+        --root "$TMP_DIR/cargo-root" || die "cargo install failed"
+    fi
     install_binary "$TMP_DIR/cargo-root/bin/kuro"
     INSTALLED=1
   else
