@@ -1,0 +1,5 @@
+# Developer tooling, not part of the project's language breakdown.
+scripts/record-preview.py linguist-detectable=false
+
+# Keep the README demo asset as a binary file.
+docs/preview.gif binary
