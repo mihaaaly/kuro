@@ -227,7 +227,12 @@ fn pty_image_viewer_uses_halfblock_fallback() {
     fs::create_dir(&work).unwrap();
     let png = work.join("sample.png");
     let image = image::RgbaImage::from_fn(16, 16, |x, y| {
-        image::Rgba([(x * 16) as u8, (y * 16) as u8, 128, 255])
+        image::Rgba([
+            u8::try_from(x * 16).unwrap(),
+            u8::try_from(y * 16).unwrap(),
+            128,
+            255,
+        ])
     });
     image::DynamicImage::ImageRgba8(image).save(&png).unwrap();
     let config = write_config(tmp.path(), "");
@@ -288,7 +293,7 @@ fn pty_content_search_opens_hit_and_cancels_with_escape() {
     let mut body = String::from("line one\nline two\n");
     body.push_str("needle target line\n");
     for line in 4..=12 {
-        body.push_str(&format!("line {line}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("line {line}\n"));
     }
     fs::write(work.join("sub/needle.txt"), body).unwrap();
     fs::write(work.join("notes.txt"), b"alpha\nbeta\n").unwrap();

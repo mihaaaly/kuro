@@ -83,7 +83,7 @@ impl FsWatcher {
         let thread_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("fs-watcher".into())
-            .spawn(move || watcher_loop(thread_slot, wake_rx, updates_tx, thread_stop))
+            .spawn(move || watcher_loop(&thread_slot, &wake_rx, &updates_tx, &thread_stop))
             .ok();
 
         Self {
@@ -111,7 +111,7 @@ impl FsWatcher {
             let mut slot = self
                 .roots_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(WatchRoots {
                 current: current.to_path_buf(),
                 parent: parent.map(Path::to_path_buf),
@@ -142,7 +142,7 @@ impl FsWatcher {
             let mut slot = self
                 .roots_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         self.wake_tx.take();
@@ -167,10 +167,10 @@ impl Drop for FsWatcher {
 }
 
 fn watcher_loop(
-    roots_slot: Arc<Mutex<Option<WatchRoots>>>,
-    wake_rx: Receiver<()>,
-    updates_tx: Sender<FsChange>,
-    stop: Arc<AtomicBool>,
+    roots_slot: &Arc<Mutex<Option<WatchRoots>>>,
+    wake_rx: &Receiver<()>,
+    updates_tx: &Sender<FsChange>,
+    stop: &Arc<AtomicBool>,
 ) {
     let (raw_tx, raw_rx) = bounded::<()>(64);
     // Only content/name/attribute changes matter; access events (triggered by
@@ -198,7 +198,7 @@ fn watcher_loop(
         let roots = {
             let mut slot = roots_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.take()
         };
         if let Some(roots) = roots {
@@ -212,7 +212,7 @@ fn watcher_loop(
         }
 
         let mut selector = Select::new();
-        let wake_index = selector.recv(&wake_rx);
+        let wake_index = selector.recv(wake_rx);
         let raw_index = raw_connected.then(|| selector.recv(&raw_rx));
 
         let selected = match debouncer.deadline() {
@@ -225,7 +225,7 @@ fn watcher_loop(
             continue;
         };
         if operation.index() == wake_index {
-            if operation.recv(&wake_rx).is_err() {
+            if operation.recv(wake_rx).is_err() {
                 break;
             }
             continue;

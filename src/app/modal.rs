@@ -75,8 +75,8 @@ impl AppState {
                 has_dir,
                 permanent,
             } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_delete(&paths, permanent),
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+                KeyCode::Char('y' | 'Y') => self.confirm_delete(&paths, permanent),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
                 _ => {
                     self.modal = Some(ModalState::ConfirmDelete {
                         paths,
@@ -227,6 +227,7 @@ impl AppState {
                 renames,
                 sources,
                 existing,
+                editor_mode,
             } => {
                 let mut changed = false;
                 match key.code {
@@ -247,19 +248,23 @@ impl AppState {
                             renames,
                             sources,
                             existing,
+                            editor_mode,
                         });
                         return Action::Continue;
                     }
-                    KeyCode::Backspace => {
+                    KeyCode::Backspace if !editor_mode => {
                         expression.pop();
                         changed = true;
                     }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char('u')
+                        if !editor_mode && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
                         expression.clear();
                         changed = true;
                     }
                     KeyCode::Char(c)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        if !editor_mode
+                            && !key.modifiers.contains(KeyModifiers::CONTROL)
                             && !key.modifiers.contains(KeyModifiers::ALT) =>
                     {
                         expression.push(c);
@@ -277,12 +282,13 @@ impl AppState {
                         renames,
                         sources,
                         existing,
+                        editor_mode,
                     });
                 }
             }
             ModalState::ConfirmRun { path, name } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => return Action::RunExecutable(path),
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+                KeyCode::Char('y' | 'Y') => return Action::RunExecutable(path),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
                 _ => {
                     self.modal = Some(ModalState::ConfirmRun { path, name });
                 }

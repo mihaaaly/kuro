@@ -390,7 +390,7 @@ fn color_distance(r: u8, g: u8, b: u8, pr: u8, pg: u8, pb: u8) -> u32 {
     let dr = i32::from(r) - i32::from(pr);
     let dg = i32::from(g) - i32::from(pg);
     let db = i32::from(b) - i32::from(pb);
-    (dr * dr + dg * dg + db * db) as u32
+    (dr * dr + dg * dg + db * db).cast_unsigned()
 }
 
 #[cfg(test)]

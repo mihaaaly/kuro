@@ -8,8 +8,9 @@ desktop openers.
 
 Build requirements:
 
-- A stable Rust toolchain with Rust 2024 edition support (`cargo`, `rustc`)
+- A stable Rust toolchain meeting the MSRV (`rust-version = "1.91"` in `Cargo.toml`, Rust 2024 edition)
 - A C compiler and `make` (used by the bundled compression crates)
+- Optional: `cargo-deny` (`cargo install --locked cargo-deny`) to run `cargo deny check` locally
 - Optional: `tmux` for integration tests and `scripts/perf-check.sh`
 - Optional: `zsh` and `fish` to exercise every shell wrapper locally
 - Optional: poppler-utils (`pdftoppm`, `pdftotext`, `pdfinfo`) for PDF rendering and
@@ -47,6 +48,12 @@ is recorded in `Cargo.toml`; do not hand-write guessed versions.
   signals, and after editor/external-command suspension. Avoid cursor-position (DSR)
   queries on hot paths and keep the capability probe bounded.
 
+## MSRV policy
+
+`kuro` declares its Minimum Supported Rust Version (`rust-version`) in `Cargo.toml`
+(currently **1.91**, enforced on Linux in CI with `cargo check --all-targets --locked`).
+MSRV bumps are treated as minor-version changes and noted in `CHANGELOG.md`.
+
 ## Checks
 
 Run these before opening a pull request:
@@ -55,6 +62,7 @@ Run these before opening a pull request:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```
 
 Additional suites:

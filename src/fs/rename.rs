@@ -1,8 +1,72 @@
 //! Pure batch-rename planning and validation for the live preview modal.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::Regex;
+
+static EDITOR_RENAME_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// RAII guard for a `0600` temporary rename list file edited in `$EDITOR`.
+/// Always removes the file on drop.
+#[derive(Debug)]
+pub struct EditorRenameFile {
+    path: PathBuf,
+}
+
+impl EditorRenameFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EditorRenameFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Writes `names` (one per line) to a newly created `0600` temp file in `dir`.
+pub fn write_editor_rename_file(dir: &Path, names: &[String]) -> io::Result<EditorRenameFile> {
+    fs::create_dir_all(dir)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = EDITOR_RENAME_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("kuro-rename-{pid}-{seq}.txt"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let mut content = String::new();
+                for name in names {
+                    content.push_str(name);
+                    content.push('\n');
+                }
+                if let Err(err) = file
+                    .write_all(content.as_bytes())
+                    .and_then(|()| file.flush())
+                {
+                    let _ = fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(EditorRenameFile { path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique editor rename temp file",
+    ))
+}
 
 /// Result of applying a batch-rename expression to a set of names.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -72,7 +136,6 @@ pub fn plan_batch_rename(
         };
     }
 
-    let mut plan = BatchRenamePlan::default();
     let mut new_names = Vec::with_capacity(names.len());
     for (index, name) in names.iter().enumerate() {
         let new_name = if let Some((regex, replacement)) = &regex {
@@ -80,16 +143,60 @@ pub fn plan_batch_rename(
         } else {
             expand_template(expression, name, index + 1)
         };
-        if let Some(error) = validate_name(&new_name) {
+        new_names.push(new_name);
+    }
+
+    validate_rename_targets(names, &new_names, existing, true)
+}
+
+/// Plans a bulk rename from the edited text produced by `$EDITOR`.
+///
+/// Expects one name per line matching `names.len()`. Empty lines, invalid
+/// names, duplicate targets, and collisions with non-source entries produce
+/// an error. If all names are unchanged, returns an empty `renames` vec with
+/// `error: None`.
+pub fn plan_editor_rename(
+    names: &[String],
+    existing: &HashSet<String>,
+    edited: &str,
+) -> BatchRenamePlan {
+    if names.is_empty() {
+        return BatchRenamePlan {
+            error: Some("no entries selected".to_string()),
+            ..Default::default()
+        };
+    }
+    let new_names: Vec<String> = edited.lines().map(str::to_string).collect();
+    if new_names.len() != names.len() {
+        return BatchRenamePlan {
+            error: Some(format!(
+                "line count mismatch: expected {}, got {}",
+                names.len(),
+                new_names.len()
+            )),
+            ..Default::default()
+        };
+    }
+    validate_rename_targets(names, &new_names, existing, false)
+}
+
+fn validate_rename_targets(
+    names: &[String],
+    new_names: &[String],
+    existing: &HashSet<String>,
+    error_on_no_change: bool,
+) -> BatchRenamePlan {
+    let mut plan = BatchRenamePlan::default();
+    for new_name in new_names {
+        if let Some(error) = validate_name(new_name) {
             plan.error = Some(error);
             return plan;
         }
-        new_names.push(new_name);
     }
 
     // Duplicate targets are always invalid.
     let mut seen: HashMap<&str, &str> = HashMap::new();
-    for (old_name, new_name) in names.iter().zip(&new_names) {
+    for (old_name, new_name) in names.iter().zip(new_names) {
         if let Some(previous) = seen.insert(new_name.as_str(), old_name.as_str()) {
             plan.error = Some(format!(
                 "multiple entries would become '{new_name}' ({previous} and {old_name})"
@@ -100,11 +207,11 @@ pub fn plan_batch_rename(
 
     let changed_sources: HashSet<&str> = names
         .iter()
-        .zip(&new_names)
+        .zip(new_names)
         .filter(|(old, new)| old != new)
         .map(|(old, _)| old.as_str())
         .collect();
-    for (old_name, new_name) in names.iter().zip(&new_names) {
+    for (old_name, new_name) in names.iter().zip(new_names) {
         if old_name == new_name {
             plan.skipped.push(old_name.clone());
             continue;
@@ -115,15 +222,18 @@ pub fn plan_batch_rename(
         }
         plan.renames.push((old_name.clone(), new_name.clone()));
     }
-    if plan.renames.is_empty() && plan.error.is_none() {
+    if error_on_no_change && plan.renames.is_empty() && plan.error.is_none() {
         plan.error = Some("no names would change".to_string());
     }
     plan
 }
 
-fn validate_name(name: &str) -> Option<String> {
+pub(crate) fn validate_name(name: &str) -> Option<String> {
     if name.is_empty() {
         return Some("rename would produce an empty name".to_string());
+    }
+    if name.contains('\0') {
+        return Some("invalid name contains NUL byte".to_string());
     }
     if name.contains('/') {
         return Some(format!("invalid name contains '/': {name}"));
@@ -217,11 +327,17 @@ mod tests {
     use super::*;
 
     fn names(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
+        values
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
     }
 
     fn existing(values: &[&str]) -> HashSet<String> {
-        values.iter().map(|value| value.to_string()).collect()
+        values
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
     }
 
     #[test]
@@ -308,5 +424,98 @@ mod tests {
                 ("notes".to_string(), "notes.bak".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn editor_rename_handles_swaps_cycles_and_skips_unchanged() {
+        let source = names(&["a.txt", "b.txt", "c.txt"]);
+        let existing = existing(&["a.txt", "b.txt", "c.txt", "stay.txt"]);
+
+        // 2-way swap + unchanged
+        let plan = plan_editor_rename(&source, &existing, "b.txt\na.txt\nc.txt\n");
+        assert!(plan.error.is_none(), "{:?}", plan.error);
+        assert_eq!(
+            plan.renames,
+            vec![
+                ("a.txt".to_string(), "b.txt".to_string()),
+                ("b.txt".to_string(), "a.txt".to_string()),
+            ]
+        );
+        assert_eq!(plan.skipped, vec!["c.txt".to_string()]);
+
+        // 3-way cycle
+        let plan = plan_editor_rename(&source, &existing, "b.txt\nc.txt\na.txt\n");
+        assert!(plan.error.is_none(), "{:?}", plan.error);
+        assert_eq!(plan.renames.len(), 3);
+
+        // Unchanged returns empty renames and no error
+        let plan = plan_editor_rename(&source, &existing, "a.txt\nb.txt\nc.txt\n");
+        assert!(plan.error.is_none());
+        assert!(plan.renames.is_empty());
+        assert_eq!(plan.skipped.len(), 3);
+    }
+
+    #[test]
+    fn editor_rename_rejects_count_mismatch_empty_duplicates_and_invalid_names() {
+        let source = names(&["a.txt", "b.txt"]);
+        let existing = existing(&["a.txt", "b.txt", "other.txt"]);
+
+        // Line count mismatch (too few / too many)
+        let plan = plan_editor_rename(&source, &existing, "a.txt\n");
+        assert!(plan.error.unwrap().contains("line count mismatch"));
+        let plan = plan_editor_rename(&source, &existing, "a.txt\nb.txt\nc.txt\n");
+        assert!(plan.error.unwrap().contains("line count mismatch"));
+
+        // Empty line
+        let plan = plan_editor_rename(&source, &existing, "a.txt\n\n");
+        assert!(plan.error.unwrap().contains("empty name"));
+
+        // Duplicate target
+        let plan = plan_editor_rename(&source, &existing, "same.txt\nsame.txt\n");
+        assert!(plan.error.unwrap().contains("multiple entries"));
+
+        // Collision with non-source existing name
+        let plan = plan_editor_rename(&source, &existing, "other.txt\nb.txt\n");
+        assert!(plan.error.unwrap().contains("already exists"));
+
+        // Invalid names: slash, NUL, dot, dotdot
+        assert!(
+            plan_editor_rename(&source, &existing, "sub/a.txt\nb.txt\n")
+                .error
+                .unwrap()
+                .contains('/')
+        );
+        assert!(
+            plan_editor_rename(&source, &existing, "a\0.txt\nb.txt\n")
+                .error
+                .unwrap()
+                .contains("NUL")
+        );
+        assert!(
+            plan_editor_rename(&source, &existing, ".\nb.txt\n")
+                .error
+                .is_some()
+        );
+        assert!(
+            plan_editor_rename(&source, &existing, "..\nb.txt\n")
+                .error
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn editor_rename_temp_file_is_0600_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = {
+            let file =
+                write_editor_rename_file(tmp.path(), &names(&["one.txt", "two.txt"])).unwrap();
+            let path = file.path().to_path_buf();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "one.txt\ntwo.txt\n");
+            path
+        };
+        assert!(!path.exists(), "temp file must be removed on drop");
     }
 }

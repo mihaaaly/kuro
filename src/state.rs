@@ -26,3 +26,13 @@ pub fn journal_path() -> io::Result<PathBuf> {
 pub fn session_path() -> io::Result<PathBuf> {
     Ok(state_dir()?.join("session.toml"))
 }
+
+/// Path of the directory bookmarks file.
+pub fn bookmarks_path() -> io::Result<PathBuf> {
+    Ok(state_dir()?.join("bookmarks.toml"))
+}
+
+/// Path of the frecency database file.
+pub fn frecency_path() -> io::Result<PathBuf> {
+    Ok(state_dir()?.join("frecency.toml"))
+}

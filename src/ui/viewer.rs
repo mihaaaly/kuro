@@ -19,8 +19,9 @@ use crate::preview::image::ZoomMode;
 use crate::ui::theme::Theme;
 use crate::ui::{help, list, preview};
 use crate::viewer::{
-    ArchiveViewerState, ContentSearchPanelState, HexViewerState, ImageViewerState, PagerState,
-    PdfViewerState, SearchPanelState, TrashViewState, View,
+    ArchiveViewerState, BookmarksViewState, ContentSearchPanelState, FrecencyViewState,
+    HexViewerState, ImageViewerState, PagerState, PdfViewerState, SearchPanelState, TrashViewState,
+    View,
 };
 
 /// Cell area available for a fullscreen view's content (everything except
@@ -60,6 +61,8 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
             render_content_search_panel(frame, state, area, theme, &content_search_marks)
         }
         View::Trash(state) => render_trash_view(frame, state, area, theme),
+        View::Bookmarks(state) => render_bookmarks_view(frame, state, area, theme),
+        View::Frecency(state) => render_frecency_view(frame, state, area, theme),
         View::Help(scroll) => help::render(
             frame,
             area,
@@ -78,13 +81,22 @@ fn render_trash_view(frame: &mut Frame, state: &mut TrashViewState, area: Rect, 
     ])
     .areas(area);
 
-    let mut header_spans = vec![
-        Span::styled(" Trash ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw(format!(
+    let root_summary = if state.root_count > 1 {
+        format!(
+            "{} item(s) across {} roots ",
+            state.entries.len(),
+            state.root_count
+        )
+    } else {
+        format!(
             "{} item(s) in {} ",
             state.entries.len(),
             state.root.display()
-        )),
+        )
+    };
+    let mut header_spans = vec![
+        Span::styled(" Trash ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(root_summary),
     ];
     if let Some(error) = &state.error {
         header_spans.push(Span::styled(
@@ -108,14 +120,25 @@ fn render_trash_view(frame: &mut Frame, state: &mut TrashViewState, area: Rect, 
             } else {
                 Style::default()
             };
-            Line::from(vec![
+            let origin = entry
+                .trash_root()
+                .map(|root| root.display().to_string())
+                .unwrap_or_default();
+            let mut spans = vec![
                 Span::styled(marker.to_string(), style),
                 Span::styled(entry.original.display().to_string(), style),
                 Span::styled(
                     format!("  {}", entry.deletion_date),
                     Style::default().fg(theme.muted),
                 ),
-            ])
+            ];
+            if !origin.is_empty() {
+                spans.push(Span::styled(
+                    format!("  {origin}"),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            Line::from(spans)
         })
         .collect();
     if lines.is_empty() {
@@ -228,7 +251,10 @@ fn render_image_metadata_overlay(
         Style::default().fg(theme.muted),
     ));
     let width = area.width.saturating_sub(4).clamp(20, 78).min(area.width);
-    let height = (lines.len() as u16 + 2).min(area.height);
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(area.height);
     let rect = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
@@ -312,8 +338,7 @@ fn render_pager(frame: &mut Frame, state: &PagerState, area: Rect, theme: Theme)
         let highlight_lines: &[usize] = state
             .search
             .as_ref()
-            .map(|search| search.matches.as_slice())
-            .unwrap_or(&[]);
+            .map_or(&[], |search| search.matches.as_slice());
         let take_limit = if state.wrap {
             total
         } else {
@@ -463,11 +488,10 @@ fn render_content_search_panel(
             let marker = if index == state.selected { "> " } else { "  " };
             let marked = marks.contains(&item.path);
             let mark = if marked { "● " } else { "  " };
-            let relative = item
-                .path
-                .strip_prefix(&state.root)
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| item.path.display().to_string());
+            let relative = item.path.strip_prefix(&state.root).map_or_else(
+                |_| item.path.display().to_string(),
+                |path| path.display().to_string(),
+            );
             let style = if index == state.selected {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else {
@@ -510,11 +534,10 @@ fn render_content_search_panel(
     if let Some(context_area) = context_area {
         let mut context_lines = Vec::new();
         if let Some(hit) = state.selected_result() {
-            let relative = hit
-                .path
-                .strip_prefix(&state.root)
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| hit.path.display().to_string());
+            let relative = hit.path.strip_prefix(&state.root).map_or_else(
+                |_| hit.path.display().to_string(),
+                |path| path.display().to_string(),
+            );
             context_lines.push(Line::styled(
                 format!(" Context: {relative}"),
                 Style::default()
@@ -620,11 +643,10 @@ fn render_search_panel(frame: &mut Frame, state: &mut SearchPanelState, area: Re
         .map(|(row, item)| {
             let index = offset + row;
             let marker = if index == state.selected { "> " } else { "  " };
-            let relative = item
-                .path
-                .strip_prefix(&state.root)
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| item.path.display().to_string());
+            let relative = item.path.strip_prefix(&state.root).map_or_else(
+                |_| item.path.display().to_string(),
+                |path| path.display().to_string(),
+            );
             let style = if index == state.selected {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else if item.is_dir {
@@ -1072,4 +1094,120 @@ fn render_message(frame: &mut Frame, area: Rect, message: &str, color: Color) {
     ))
     .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
+}
+
+fn render_bookmarks_view(frame: &mut Frame, state: &BookmarksViewState, area: Rect, theme: Theme) {
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Bookmarks ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!("{} slot(s)", state.entries.len())),
+        ])),
+        header,
+    );
+
+    if state.entries.is_empty() {
+        render_message(
+            frame,
+            body,
+            "No bookmarks yet (press m <key> or run :bookmark <key> [path]).",
+            theme.muted,
+        );
+    } else {
+        let height = usize::from(body.height);
+        let offset = list::visible_offset(state.entries.len(), Some(state.selected), height);
+        let end = (offset + height).min(state.entries.len());
+        let lines: Vec<Line<'static>> = state.entries[offset..end]
+            .iter()
+            .enumerate()
+            .map(|(row, (slot, path))| {
+                let index = offset + row;
+                let marker = if index == state.selected { "> " } else { "  " };
+                let style = if index == state.selected {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                Line::from(vec![
+                    Span::styled(format!("{marker}'{slot}'  "), style),
+                    Span::styled(path.display().to_string(), style),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            " j/k move · Enter jump · d delete · Esc/q close",
+            Style::default().fg(theme.muted),
+        )),
+        status,
+    );
+}
+
+fn render_frecency_view(frame: &mut Frame, state: &FrecencyViewState, area: Rect, theme: Theme) {
+    let [header, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Frecency ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{}\u{2588}", state.query),
+                Style::default().fg(theme.accent),
+            ),
+            Span::raw(format!("  {} match(es)", state.entries.len())),
+        ])),
+        header,
+    );
+
+    if state.entries.is_empty() {
+        render_message(
+            frame,
+            body,
+            "No matching directories (enable [history] frecency = true in config.toml).",
+            theme.muted,
+        );
+    } else {
+        let height = usize::from(body.height);
+        let offset = list::visible_offset(state.entries.len(), Some(state.selected), height);
+        let end = (offset + height).min(state.entries.len());
+        let lines: Vec<Line<'static>> = state.entries[offset..end]
+            .iter()
+            .enumerate()
+            .map(|(row, (path, score))| {
+                let index = offset + row;
+                let marker = if index == state.selected { "> " } else { "  " };
+                let style = if index == state.selected {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                Line::from(vec![
+                    Span::styled(format!("{marker}{score:6.1}  "), style),
+                    Span::styled(path.display().to_string(), style),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            " Type to filter · Up/Down/Ctrl+j/k move · Enter jump · Ctrl+U clear · Esc close",
+            Style::default().fg(theme.muted),
+        )),
+        status,
+    );
 }

@@ -1,5 +1,5 @@
 .\" Manual page for kuro
-.TH KURO 1 "2026-12-23" "kuro 0.2.0" "User Commands"
+.TH KURO 1 "2026-12-27" "kuro 0.3.0" "User Commands"
 .SH NAME
 kuro \- terminal-native file manager with asynchronous previews
 .SH SYNOPSIS
@@ -132,8 +132,8 @@ Parent directory / enter directory or open file.
 .BR Home/G
 First/last entry.
 .TP
-.B .
-Toggle hidden files.
+.BR . ", " z
+Toggle hidden files; toggle recursive apparent directory sizes in the current pane.
 .TP
 .BR a ", " r ", " c ", " T
 New file or directory; rename; duplicate; touch.
@@ -147,11 +147,11 @@ Move to trash (or permanent delete if configured) / confirmed permanent delete.
 .BR u/U
 Undo/redo operation journal.
 .TP
-.BR B ", " P ", " L
-Batch rename marked entries; permissions modal; create symlink.
+.BR B ", " E ", " P ", " L
+Batch rename marked entries; bulk rename marked or visible entries in \fB$EDITOR\fR (\fB:rename\-editor\fR); permissions modal; create symlink.
 .TP
-.BR Y ", " "Alt+y"
-Copy selected path/filename to the terminal clipboard using OSC 52.
+.BR Y ", " "Alt+y" ", " "Alt+s"
+Copy selected path/filename to the terminal clipboard using OSC 52; send marked or selected paths literally to a neighbouring tmux pane (\fB:send [target]\fR) without suspending the TUI or sending Enter.
 .TP
 .BR Space ", " V ", " A ", " I ", " C
 Toggle mark; range-select; mark all; invert marks; clear marks.
@@ -167,8 +167,9 @@ Recursive content search (plain text or \fBre:\fR regex); Enter opens the hit at
 its line, Space marks the hit file, and Esc cancels.
 .TP
 .B :trash list
-Open the trash view; Enter restores the selected entry with skip/rename/overwrite
-conflict handling, r refreshes, and Esc/q closes.
+Open the trash view (home trash plus per-mount trash roots on Linux); Enter restores
+the selected entry with skip/rename/overwrite conflict handling, r refreshes, and
+Esc/q closes.
 .TP
 .BR t ", " w ", " Tab ", " "Shift+Tab"
 New tab; close tab; next/previous tab.
@@ -177,7 +178,10 @@ New tab; close tab; next/previous tab.
 Back/forward navigation history (also Alt+Left / Alt+Right).
 .TP
 .B :
-Command mode (\fB:cd <path>\fR, \fB:path <path>\fR).
+Command mode (\fB:cd <path>\fR, \fB:path <path>\fR, \fB:bookmarks\fR, \fB:z <query>\fR, \fB:zi [query]\fR).
+.TP
+.BR m ", " '
+Set a directory bookmark (\fBa-z\fR/\fB0-9\fR); jump to a bookmark or return to the previous directory (\fB''\fR).
 .TP
 .B ~
 Jump to home directory.
@@ -270,8 +274,15 @@ Default configuration file (or
 .IR $XDG_CONFIG_HOME/kuro/config.toml ).
 .TP
 .I ~/.local/share/Trash
-Freedesktop trash root on non-macOS systems (or
+Home freedesktop trash root on non-macOS systems (or
 .IR $XDG_DATA_HOME/Trash ).
+Items on other filesystems use
+.I $topdir/.Trash/$uid
+(when sticky) or
+.IR $topdir/.Trash-$uid ,
+falling back per
+.B [delete] cross_device_trash
+(\fBhome\fR or \fBrefuse\fR).
 .TP
 .I ~/.Trash
 Trash root on macOS.

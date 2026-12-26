@@ -49,6 +49,15 @@ pub struct MediaInfo {
     pub track: Option<String>,
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // non-negative finite media duration/bitrate
+fn f64_to_u64(value: f64) -> u64 {
+    if !value.is_finite() || value <= 0.0 {
+        0
+    } else {
+        value as u64
+    }
+}
+
 impl MediaInfo {
     pub fn label(&self) -> &'static str {
         if self.is_video { "Video" } else { "Audio" }
@@ -58,7 +67,7 @@ impl MediaInfo {
         if !seconds.is_finite() || seconds < 0.0 {
             return "unknown".to_string();
         }
-        let total = seconds.round() as u64;
+        let total = f64_to_u64(seconds.round());
         let hours = total / 3600;
         let minutes = (total % 3600) / 60;
         let secs = total % 60;
@@ -153,7 +162,8 @@ pub fn probe_media(path: &Path) -> io::Result<MediaInfo> {
         });
     }
     let mut file = File::open(path)?;
-    let header_len = file_size.min(MAX_HEADER_BYTES as u64) as usize;
+    let header_len =
+        usize::try_from(file_size.min(MAX_HEADER_BYTES as u64)).unwrap_or(MAX_HEADER_BYTES);
     let mut header = vec![0u8; header_len];
     file.read_exact(&mut header)?;
 
@@ -198,10 +208,10 @@ fn container_name(path: &Path) -> String {
     match extension_of(path).as_deref() {
         Some("mp3") => "MP3".to_string(),
         Some("flac") => "FLAC".to_string(),
-        Some("wav") | Some("wave") => "WAV".to_string(),
-        Some("ogg") | Some("oga") => "OGG".to_string(),
+        Some("wav" | "wave") => "WAV".to_string(),
+        Some("ogg" | "oga") => "OGG".to_string(),
         Some("opus") => "Ogg Opus".to_string(),
-        Some("m4a") | Some("mp4") | Some("m4v") | Some("mov") => "MP4".to_string(),
+        Some("m4a" | "mp4" | "m4v" | "mov") => "MP4".to_string(),
         Some("mkv") => "Matroska".to_string(),
         Some("webm") => "WebM".to_string(),
         Some("avi") => "AVI".to_string(),
@@ -216,7 +226,7 @@ fn read_tail(file: &mut File, file_size: u64) -> io::Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     file.seek(SeekFrom::Start(file_size - tail_len))?;
-    let mut tail = vec![0u8; tail_len as usize];
+    let mut tail = vec![0u8; usize::try_from(tail_len).unwrap_or(MAX_TAIL_BYTES)];
     file.read_exact(&mut tail)?;
     Ok(tail)
 }
@@ -265,7 +275,7 @@ fn probe_wav(header: &[u8], file_size: u64) -> MediaInfo {
                     }
                     .to_string(),
                 );
-                info.channels = read_u16_le(header, body + 2).map(|value| value as u8);
+                info.channels = read_u16_le(header, body + 2).and_then(|v| u8::try_from(v).ok());
                 info.sample_rate = read_u32_le(header, body + 4);
                 byte_rate = read_u32_le(header, body + 8);
                 info.bits_per_sample = read_u16_le(header, body + 14);
@@ -312,9 +322,9 @@ fn probe_flac(header: &[u8], file_size: u64) -> MediaInfo {
         if block_type == 0 && data.len() >= 34 {
             let packed = data[10..18].to_vec();
             let value = u64::from_be_bytes(packed.try_into().unwrap());
-            let sample_rate = ((value >> 44) & 0x000f_ffff) as u32;
-            let channels = (((value >> 41) & 0x7) + 1) as u8;
-            let bits = (((value >> 36) & 0x1f) + 1) as u16;
+            let sample_rate = u32::try_from((value >> 44) & 0x000f_ffff).unwrap_or(0);
+            let channels = u8::try_from(((value >> 41) & 0x7) + 1).unwrap_or(0);
+            let bits = u16::try_from(((value >> 36) & 0x1f) + 1).unwrap_or(0);
             let total_samples = value & 0x0000_000f_ffff_ffff;
             info.sample_rate = Some(sample_rate);
             info.channels = Some(channels);
@@ -323,7 +333,7 @@ fn probe_flac(header: &[u8], file_size: u64) -> MediaInfo {
                 let duration = total_samples as f64 / f64::from(sample_rate);
                 info.duration_secs = Some(duration);
                 if duration > 0.0 {
-                    info.bitrate_bps = Some((file_size as f64 * 8.0 / duration) as u64);
+                    info.bitrate_bps = Some(f64_to_u64(file_size as f64 * 8.0 / duration));
                 }
             }
         } else if block_type == 4 {
@@ -399,7 +409,7 @@ fn probe_ogg(header: &[u8], tail: &[u8], file_size: u64) -> MediaInfo {
         let duration = granule as f64 / f64::from(rate);
         info.duration_secs = Some(duration);
         if duration > 0.0 {
-            info.bitrate_bps = Some((file_size as f64 * 8.0 / duration) as u64);
+            info.bitrate_bps = Some(f64_to_u64(file_size as f64 * 8.0 / duration));
         }
     }
     info
@@ -642,7 +652,8 @@ fn read_mp4_moov(file: &mut File, file_size: u64) -> io::Result<Vec<u8>> {
         }
         if box_type == b"moov" {
             let body_len = size.saturating_sub(header_len);
-            let want = body_len.min(MAX_MP4_MOOV_BYTES as u64) as usize;
+            let want = usize::try_from(body_len.min(MAX_MP4_MOOV_BYTES as u64))
+                .unwrap_or(MAX_MP4_MOOV_BYTES);
             file.seek(SeekFrom::Start(pos + header_len))?;
             let mut moov = vec![0u8; want];
             file.read_exact(&mut moov)?;
@@ -678,7 +689,7 @@ fn probe_mp4(header: &[u8], moov: &[u8], file_size: u64) -> MediaInfo {
         let duration = duration as f64 / f64::from(timescale);
         info.duration_secs = Some(duration);
         if duration > 0.0 {
-            info.bitrate_bps = Some((file_size as f64 * 8.0 / duration) as u64);
+            info.bitrate_bps = Some(f64_to_u64(file_size as f64 * 8.0 / duration));
         }
     }
     // Pick codec fourccs from the moov sample descriptions.
@@ -755,7 +766,7 @@ fn probe_avi(header: &[u8], file_size: u64) -> MediaInfo {
                 let duration = f64::from(micros) * f64::from(frames) / 1_000_000.0;
                 info.duration_secs = Some(duration);
                 if duration > 0.0 {
-                    info.bitrate_bps = Some((file_size as f64 * 8.0 / duration) as u64);
+                    info.bitrate_bps = Some(f64_to_u64(file_size as f64 * 8.0 / duration));
                 }
             }
         }
@@ -796,7 +807,7 @@ fn probe_ebml(header: &[u8], file_size: u64) -> MediaInfo {
         let seconds = duration * scale as f64 / 1_000_000_000.0;
         info.duration_secs = Some(seconds);
         if seconds > 0.0 {
-            info.bitrate_bps = Some((file_size as f64 * 8.0 / seconds) as u64);
+            info.bitrate_bps = Some(f64_to_u64(file_size as f64 * 8.0 / seconds));
         }
     }
     info
@@ -820,7 +831,9 @@ fn parse_ebml_known(bytes: &[u8], info: &mut MediaInfo, events: &mut Vec<EbmlVal
             break;
         };
         let body_start = offset + id_len + size_len;
-        let body_end = body_start.saturating_add(size as usize).min(bytes.len());
+        let body_end = body_start
+            .saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+            .min(bytes.len());
         if body_start > bytes.len() {
             break;
         }
@@ -846,8 +859,8 @@ fn parse_ebml_known(bytes: &[u8], info: &mut MediaInfo, events: &mut Vec<EbmlVal
                     )));
                 }
             }
-            0xb0 => info.width = read_ebml_uint(body).map(|v| v as u32),
-            0xba => info.height = read_ebml_uint(body).map(|v| v as u32),
+            0xb0 => info.width = read_ebml_uint(body).and_then(|v| u32::try_from(v).ok()),
+            0xba => info.height = read_ebml_uint(body).and_then(|v| u32::try_from(v).ok()),
             0x86 => {
                 let codec = String::from_utf8_lossy(body).trim_matches('\0').to_string();
                 if codec.starts_with('V') {
@@ -860,11 +873,11 @@ fn parse_ebml_known(bytes: &[u8], info: &mut MediaInfo, events: &mut Vec<EbmlVal
                 if body.len() == 8 {
                     let rate = f64::from_be_bytes(body.try_into().unwrap());
                     if rate.is_finite() && rate > 0.0 {
-                        info.sample_rate = Some(rate.round() as u32);
+                        info.sample_rate = u32::try_from(f64_to_u64(rate.round())).ok();
                     }
                 }
             }
-            0x9f => info.channels = read_ebml_uint(body).map(|v| v as u8),
+            0x9f => info.channels = read_ebml_uint(body).and_then(|v| u8::try_from(v).ok()),
             _ => {}
         }
         if size == 0 {
@@ -1011,11 +1024,11 @@ mod tests {
         comments.extend_from_slice(&0u32.to_le_bytes());
         comments.extend_from_slice(&2u32.to_le_bytes());
         for entry in ["TITLE=Test Song", "ARTIST=Unit"] {
-            comments.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            comments.extend_from_slice(&u32::try_from(entry.len()).unwrap().to_le_bytes());
             comments.extend_from_slice(entry.as_bytes());
         }
         data.push(0x84);
-        let len = comments.len() as u32;
+        let len = u32::try_from(comments.len()).unwrap();
         data.extend_from_slice(&[
             ((len >> 16) & 0xff) as u8,
             ((len >> 8) & 0xff) as u8,

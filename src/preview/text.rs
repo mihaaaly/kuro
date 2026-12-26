@@ -369,7 +369,7 @@ fn highlight(path: &Path, text: &str) -> Vec<Line<'static>> {
     {
         let mut cache = highlight_cache()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(lines) = cache.get(&key) {
             let mut out = lines.clone();
             append_plain_tail(&mut out, text, window_lines);
@@ -381,7 +381,7 @@ fn highlight(path: &Path, text: &str) -> Vec<Line<'static>> {
     {
         let mut cache = highlight_cache()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.put(key, lines.clone());
     }
     append_plain_tail(&mut lines, text, window_lines);
@@ -653,7 +653,10 @@ mod tests {
         let path = tmp.path().join("large.rs");
         let mut content = String::new();
         for index in 0..(HIGHLIGHT_WINDOW_LINES + 40) {
-            content.push_str(&format!("fn generated_{index}() -> u32 {{ {index} }}\n"));
+            let _ = std::fmt::Write::write_fmt(
+                &mut content,
+                format_args!("fn generated_{index}() -> u32 {{ {index} }}\n"),
+            );
         }
         fs::write(&path, &content).unwrap();
         let first = preview_text(&path);

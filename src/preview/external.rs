@@ -77,7 +77,7 @@ impl ExternalPreviewer {
                 .path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .map(|ext| ext.to_ascii_lowercase())
+                .map(str::to_ascii_lowercase)
             else {
                 return false;
             };
@@ -106,7 +106,7 @@ impl ExternalPreviewer {
             let classifier = self
                 .classifier
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             classifier.classify_with_mime(entry)
         };
         if let Some(expected) = self.spec.kind
@@ -155,8 +155,7 @@ impl Previewer for ExternalPreviewer {
             .path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
         let (expanded, _paths0_guard) = match self.spec.command.prepare(&entry.path, &[], &cwd) {
             Ok(prepared) => prepared,
             Err(err) => return PreviewContent::Error(format!("{}: {err}", entry.path.display())),
@@ -233,11 +232,13 @@ fn build_command(spec: &CommandSpec) -> Result<Command, String> {
 
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
+    if let Ok(pid) = i32::try_from(pid)
+        && pid > 0
+    {
         // SAFETY: plain kill(2) syscall with a negative pid targeting the
         // child's dedicated process group created above.
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
         }
     }
 }
@@ -286,7 +287,7 @@ pub fn run_command_limited(
                     Ok(n) => {
                         let mut buffer = reader_bytes
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let limit = max_bytes.saturating_add(1);
                         let room = limit.saturating_sub(buffer.len());
                         if room > 0 {
@@ -347,7 +348,7 @@ pub fn run_command_limited(
 
     let mut data = bytes
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let truncated = data.len() > max_bytes;
     data.truncate(max_bytes);
@@ -388,8 +389,8 @@ mod tests {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             path: path.to_path_buf(),
-            is_dir: metadata.as_ref().is_some_and(|m| m.is_dir()),
-            size: metadata.as_ref().map(|m| m.len()).unwrap_or(0),
+            is_dir: metadata.as_ref().is_some_and(std::fs::Metadata::is_dir),
+            size: metadata.as_ref().map_or(0, std::fs::Metadata::len),
             mode: 0o644,
             is_symlink: false,
             is_special: false,
@@ -433,7 +434,8 @@ mod tests {
         match previewer.preview(&entry) {
             PreviewContent::Text { lines, truncated } => {
                 assert!(!truncated);
-                let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+                let text: Vec<String> =
+                    lines.iter().map(std::string::ToString::to_string).collect();
                 assert_eq!(text, vec!["name=note.txt", "hello"]);
             }
             other => panic!("expected text preview, got {other:?}"),
@@ -535,7 +537,8 @@ mod tests {
         let start = Instant::now();
         match previewer.preview(&entry) {
             PreviewContent::Text { lines, .. } => {
-                let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+                let text: Vec<String> =
+                    lines.iter().map(std::string::ToString::to_string).collect();
                 assert_eq!(text, vec!["done"]);
             }
             other => panic!("expected text preview, got {other:?}"),

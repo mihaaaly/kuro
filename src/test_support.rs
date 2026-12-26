@@ -121,12 +121,11 @@ pub fn entry_for_path(path: &Path) -> FileEntry {
     let is_symlink = lmeta
         .as_ref()
         .is_some_and(|meta| meta.file_type().is_symlink());
-    let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
+    let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
     let mode = meta
         .as_ref()
         .or(lmeta.as_ref())
-        .map(|meta| meta.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
+        .map_or(0o644, |meta| meta.permissions().mode() & 0o7777);
     FileEntry {
         name: path
             .file_name()
@@ -137,7 +136,7 @@ pub fn entry_for_path(path: &Path) -> FileEntry {
         size: if is_dir {
             0
         } else {
-            meta.as_ref().map(|meta| meta.len()).unwrap_or(0)
+            meta.as_ref().map_or(0, std::fs::Metadata::len)
         },
         mtime: 0,
         mode,
@@ -272,7 +271,7 @@ pub fn render_screen(app: &mut AppState, width: u16, height: u16) -> String {
         }
         lines.push(row.trim_end().to_string());
     }
-    while lines.last().is_some_and(|line| line.is_empty()) {
+    while lines.last().is_some_and(std::string::String::is_empty) {
         lines.pop();
     }
     lines.join("\n")
@@ -309,22 +308,25 @@ pub fn assert_snapshot(name: &str, actual: &str) {
         )
     });
     if expected != normalized {
+        use std::fmt::Write as _;
         let mut message = format!("snapshot mismatch for {}:\n", path.display());
         for (index, (want, got)) in expected.lines().zip(normalized.lines()).enumerate() {
             if want != got {
-                message.push_str(&format!(
-                    "line {}:\n  expected: {want:?}\n  actual:   {got:?}\n",
+                let _ = writeln!(
+                    message,
+                    "line {}:\n  expected: {want:?}\n  actual:   {got:?}",
                     index + 1
-                ));
+                );
                 break;
             }
         }
         if expected.lines().count() != normalized.lines().count() {
-            message.push_str(&format!(
-                "line count: expected {}, actual {}\n",
+            let _ = writeln!(
+                message,
+                "line count: expected {}, actual {}",
                 expected.lines().count(),
                 normalized.lines().count()
-            ));
+            );
         }
         panic!("{message}");
     }

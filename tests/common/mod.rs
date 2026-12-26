@@ -140,7 +140,7 @@ impl PtySession {
     }
 
     pub fn pid(&self) -> i32 {
-        self.child.id() as i32
+        self.child.id().cast_signed()
     }
 
     pub fn raw_output(&self) -> &[u8] {
@@ -172,7 +172,7 @@ impl PtySession {
             events: libc::POLLIN,
             revents: 0,
         };
-        let timeout_ms = timeout.as_millis().min(i64::MAX as u128) as i32;
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
         if ready <= 0 {
             return;

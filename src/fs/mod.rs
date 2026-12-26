@@ -2,8 +2,10 @@
 
 pub mod content_search;
 pub mod dir;
+pub mod dir_size;
 pub mod git;
 pub mod journal;
+pub mod mounts;
 pub mod op_worker;
 pub mod ops;
 pub mod rename;
@@ -114,10 +116,10 @@ pub fn entry_for_path(path: &Path) -> io::Result<FileEntry> {
             mtime_secs(&lmeta),
         ),
     };
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     Ok(FileEntry {
         name,
         path: path.to_path_buf(),
@@ -138,9 +140,10 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         if path.is_absolute() {
             lexical_normalize(path)
         } else {
-            std::env::current_dir()
-                .map(|cwd| lexical_normalize(&cwd.join(path)))
-                .unwrap_or_else(|_| path.to_path_buf())
+            std::env::current_dir().map_or_else(
+                |_| path.to_path_buf(),
+                |cwd| lexical_normalize(&cwd.join(path)),
+            )
         }
     })
 }
@@ -309,8 +312,9 @@ fn mtime_secs(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
 /// Field used to order directory listings.
@@ -390,13 +394,37 @@ impl SortConfig {
     /// applied independently of `reverse`, so reversing never mixes
     /// directories into the files group when `dirs_first` is enabled.
     pub fn apply(self, entries: &mut [FileEntry]) {
+        self.apply_with_sizes(entries, |_| None);
+    }
+
+    /// Like [`Self::apply`], using `dir_size(entry)` when `key == SortKey::Size`
+    /// and a computed directory size is available (falling back to `entry.size`).
+    pub fn apply_with_sizes<F>(self, entries: &mut [FileEntry], dir_size: F)
+    where
+        F: Fn(&FileEntry) -> Option<u64>,
+    {
         entries.sort_by(|a, b| {
             let group = if self.dirs_first {
                 b.is_dir.cmp(&a.is_dir)
             } else {
                 Ordering::Equal
             };
-            let ordering = compare_key(a, b, self.key);
+            let ordering = match self.key {
+                SortKey::Size => {
+                    let a_size = if a.is_dir {
+                        dir_size(a).unwrap_or(a.size)
+                    } else {
+                        a.size
+                    };
+                    let b_size = if b.is_dir {
+                        dir_size(b).unwrap_or(b.size)
+                    } else {
+                        b.size
+                    };
+                    a_size.cmp(&b_size)
+                }
+                key => compare_key(a, b, key),
+            };
             let ordering = if self.reverse {
                 ordering.reverse()
             } else {

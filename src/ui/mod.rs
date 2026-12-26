@@ -231,11 +231,12 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
             parent_area,
             "Parent",
             &tab.parent_entries,
-            list::ListDecor {
+            &list::ListDecor {
                 selected: app.parent_selected(),
                 marks: &empty_marks,
                 filter: None,
                 statuses: &empty_statuses,
+                dir_sizes: None,
                 empty_text: "(empty)",
             },
             theme,
@@ -257,11 +258,12 @@ fn render_browse(frame: &mut Frame, app: &AppState) {
         layout.current,
         &current_title,
         &tab.entries,
-        list::ListDecor {
+        &list::ListDecor {
             selected: current_selected,
             marks: &tab.marks,
             filter: tab.filter.as_deref(),
             statuses: &tab.git_status,
+            dir_sizes: app.dir_sizes_enabled.then_some(app.dir_size_cache()),
             empty_text,
         },
         theme,
@@ -385,8 +387,10 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &AppState) {
                 .paths()
                 .first()
                 .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "?".to_string())
+                .map_or_else(
+                    || "?".to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
         };
         spans.push(Span::raw(format!(" │ [{}: {label}]", clipboard.label())));
     }
@@ -537,7 +541,7 @@ mod tests {
                 .buffer()
                 .content()
                 .iter()
-                .map(|cell| cell.symbol())
+                .map(ratatui::buffer::Cell::symbol)
                 .collect::<String>();
             assert!(!rendered.contains('\x1b'));
             assert!(!rendered.contains('\n'));

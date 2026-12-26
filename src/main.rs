@@ -1,8 +1,10 @@
 //! kuro — a fast, low-resource terminal file manager.
 
 mod app;
+mod bookmarks;
 mod config;
 mod event;
+mod frecency;
 mod fs;
 mod open;
 #[cfg(test)]
@@ -12,6 +14,7 @@ mod session;
 mod signals;
 mod state;
 mod terminal;
+mod tmux;
 mod ui;
 mod viewer;
 
@@ -34,11 +37,12 @@ use ratatui::DefaultTerminal;
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
-use crate::app::{Action, AppState};
+use crate::app::{Action, AppState, BulkRenameEditorRequest};
 use crate::config::{CommandSpec, Config};
 use crate::event::AppEvent;
 use crate::fs::content_search::ContentSearchUpdate;
 use crate::fs::dir::DirResult;
+use crate::fs::dir_size::DirSizeUpdate;
 use crate::fs::git::GitResult;
 use crate::fs::op_worker::OpEvent;
 use crate::fs::search::SearchUpdate;
@@ -150,8 +154,8 @@ where
             Some("--restore") => parsed.restore = true,
             Some("--print-cwd") => parsed.print_cwd = true,
             Some("--print-selection") => parsed.print_selection = true,
-            Some("-h") | Some("--help") => parsed.help = true,
-            Some("-V") | Some("--version") => parsed.version = true,
+            Some("-h" | "--help") => parsed.help = true,
+            Some("-V" | "--version") => parsed.version = true,
             Some(other) if other.starts_with('-') && other != "-" => {
                 return Err(usage_error(format!("unknown option: {other}")));
             }
@@ -171,8 +175,7 @@ fn target_for_path(arg: &Path, cwd: &Path) -> StartTarget {
         Ok(_) => StartTarget {
             dir: resolved
                 .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| cwd.to_path_buf()),
+                .map_or_else(|| cwd.to_path_buf(), Path::to_path_buf),
             select: resolved
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
@@ -199,8 +202,7 @@ fn resolve_targets(cli: &CliArgs, cwd: &Path) -> Vec<StartTarget> {
     if let Some(select) = &cli.select {
         let base = targets
             .first()
-            .map(|target| target.dir.clone())
-            .unwrap_or_else(|| cwd.to_path_buf());
+            .map_or_else(|| cwd.to_path_buf(), |target| target.dir.clone());
         let path = if select.is_absolute() {
             crate::fs::lexical_normalize(select)
         } else {
@@ -335,6 +337,7 @@ enum Flow {
         path: PathBuf,
         line: usize,
     },
+    BulkRenameEditor(BulkRenameEditorRequest),
     RunExecutable(PathBuf),
     SetMouseCapture(bool),
     CopyToClipboard(String),
@@ -351,6 +354,7 @@ struct LoopChannels<'a> {
     preview: &'a Receiver<WorkerResult>,
     archive: &'a Receiver<ArchiveResult>,
     directory: &'a Receiver<DirResult>,
+    dir_size: &'a Receiver<DirSizeUpdate>,
     git: &'a Receiver<GitResult>,
     search: &'a Receiver<SearchUpdate>,
     content_search: &'a Receiver<ContentSearchUpdate>,
@@ -396,6 +400,9 @@ fn run(
     let dir_rx = app
         .directory_results()
         .expect("directory worker should be available");
+    let dir_size_rx = app
+        .dir_size_results()
+        .expect("dir-size worker should be available");
     let git_rx = app.git_results().expect("git worker should be available");
     let search_rx = app
         .search_results()
@@ -432,6 +439,7 @@ fn run(
         &result_rx,
         &archive_rx,
         &dir_rx,
+        &dir_size_rx,
         &git_rx,
         &search_rx,
         &content_search_rx,
@@ -456,6 +464,7 @@ fn main_loop(
     preview_rx: &Receiver<WorkerResult>,
     archive_rx: &Receiver<ArchiveResult>,
     dir_rx: &Receiver<DirResult>,
+    dir_size_rx: &Receiver<DirSizeUpdate>,
     git_rx: &Receiver<GitResult>,
     search_rx: &Receiver<SearchUpdate>,
     content_search_rx: &Receiver<ContentSearchUpdate>,
@@ -468,6 +477,7 @@ fn main_loop(
         preview: preview_rx,
         archive: archive_rx,
         directory: dir_rx,
+        dir_size: dir_size_rx,
         git: git_rx,
         search: search_rx,
         content_search: content_search_rx,
@@ -497,6 +507,50 @@ fn main_loop(
                     open_in_editor_at(&path, editor.as_deref(), Some(line))
                 }) {
                     app.tab_mut().status_error = Some(format!("{}: {err}", path.display()));
+                }
+            }
+            Flow::BulkRenameEditor(request) => {
+                let editor = app.editor_command();
+                let dir = state::state_dir().unwrap_or_else(|_| std::env::temp_dir());
+                let names: Vec<String> = request
+                    .sources
+                    .iter()
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                match fs::rename::write_editor_rename_file(&dir, &names) {
+                    Ok(temp_file) => {
+                        let temp_path = temp_file.path().to_path_buf();
+                        let edit_result =
+                            suspend_and_run(terminal, app, input, input_rx, signals, || {
+                                open_in_editor(&temp_path, editor.as_deref())
+                            });
+                        match edit_result {
+                            Ok(()) => match std::fs::read_to_string(&temp_path) {
+                                Ok(edited) => {
+                                    drop(temp_file);
+                                    app.finish_bulk_rename_editor(&request, &edited);
+                                }
+                                Err(err) => {
+                                    drop(temp_file);
+                                    app.tab_mut().status_error = Some(format!(
+                                        "bulk rename: failed to read temp file: {err}"
+                                    ));
+                                    app.status_message = None;
+                                }
+                            },
+                            Err(err) => {
+                                drop(temp_file);
+                                app.tab_mut().status_error =
+                                    Some(format!("bulk rename aborted: {err}"));
+                                app.status_message = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        app.tab_mut().status_error =
+                            Some(format!("bulk rename: failed to create temp file: {err}"));
+                        app.status_message = None;
+                    }
                 }
             }
             Flow::RunExecutable(path) => {
@@ -697,6 +751,14 @@ fn wait_for_update(channels: &LoopChannels<'_>, app: &mut AppState) -> Flow {
                 }
                 // Stale directory snapshot: ignore without redrawing.
             },
+            recv(channels.dir_size) -> message => {
+                if let Ok(update) = message
+                    && app.apply_dir_size_update(update)
+                {
+                    return Flow::Continue;
+                }
+                // Stale directory-size update: ignore without redrawing.
+            },
             recv(channels.git) -> message => {
                 if let Ok(result) = message
                     && app.apply_git_result(result)
@@ -761,6 +823,7 @@ fn action_to_flow(action: Action) -> Flow {
         Action::Quit => Flow::Quit,
         Action::OpenEditor(path) => Flow::OpenEditor(path),
         Action::OpenEditorAt { path, line } => Flow::OpenEditorAt { path, line },
+        Action::BulkRenameEditor(request) => Flow::BulkRenameEditor(request),
         Action::RunExecutable(path) => Flow::RunExecutable(path),
         Action::SetMouseCapture(enabled) => Flow::SetMouseCapture(enabled),
         Action::CopyToClipboard(text) => Flow::CopyToClipboard(text),

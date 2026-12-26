@@ -1,6 +1,9 @@
 use super::*;
+use crate::fs::watcher::FsChange;
 use crate::preview::worker::{PdfRenderResult, PreviewResult, WorkerResult};
+use crate::ui::modal::InputPurpose;
 use crate::viewer::View;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -970,7 +973,7 @@ fn content_search_streams_hits_marks_and_opens_at_line() {
         if line == 40 {
             body.push_str("needle target line\n");
         } else {
-            body.push_str(&format!("line {line}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("line {line}\n"));
         }
     }
     let target = tmp.path().join("sub/target.txt");
@@ -1790,7 +1793,7 @@ fn config_applies_hidden_sort_mouse_tabs_layout_and_keymap() {
         parent = false
 
         [keybindings]
-        move_down = "z"
+        move_down = "b"
         "#,
     )
     .unwrap();
@@ -1819,7 +1822,7 @@ fn config_applies_hidden_sort_mouse_tabs_layout_and_keymap() {
     );
 
     let before = app.tab().selected;
-    app.handle_key(key(KeyCode::Char('z')));
+    app.handle_key(key(KeyCode::Char('b')));
     assert_eq!(app.tab().selected, (before + 1) % app.tab().entries.len());
     // The old default binding was replaced.
     let before = app.tab().selected;
@@ -2330,7 +2333,7 @@ fn jump_root_action_and_command_navigate_to_project_root() {
     std::fs::write(tmp.path().join("Cargo.toml"), b"[package]\nname = \"x\"\n").unwrap();
     let mut app = settled_app(tmp.path());
     let root = crate::fs::normalize_path(tmp.path());
-    app.load_dir(root.join("alpha"), None);
+    app.load_dir(&root.join("alpha"), None);
     settle(&mut app);
     assert_eq!(app.tab().cwd, root.join("alpha"));
 
@@ -2888,5 +2891,220 @@ fn custom_action_with_paths0_uses_paths0_action_variant() {
         }
         other => panic!("expected RunCommandWithPaths0, got {other:?}"),
     }
+    app.shutdown_workers();
+}
+
+#[test]
+fn bulk_rename_editor_flow_applies_renames_and_undoes_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("alpha.txt"), b"a").unwrap();
+    fs::write(work.join("beta.txt"), b"b").unwrap();
+    // Create a file whose name contains a newline to verify exclusion.
+    fs::write(work.join("bad\nname.txt"), b"x").unwrap();
+
+    let script = tmp.path().join("fake-editor.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nsed -i 's/alpha.txt/first.txt/; s/beta.txt/second.txt/' \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = settled_app(&work);
+    // Without an editor configured, E reports an error.
+    app.set_editor(None);
+    assert_eq!(app.handle_key(key(KeyCode::Char('E'))), Action::Continue);
+    assert!(
+        app.tab()
+            .status_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("$EDITOR"))
+    );
+
+    // Configure fake editor and trigger E with no marks -> all visible entries
+    // except the newline filename.
+    app.set_editor(Some(script.display().to_string()));
+    let request = match app.handle_key(key(KeyCode::Char('E'))) {
+        Action::BulkRenameEditor(req) => req,
+        other => panic!("expected BulkRenameEditor action, got {other:?}"),
+    };
+    assert_eq!(request.excluded_newlines, 1);
+    let names: Vec<String> = request
+        .sources
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect();
+    assert_eq!(names, vec!["alpha.txt", "beta.txt"]);
+
+    // Run fake editor through the real temp-file + open_in_editor path.
+    let temp_file = crate::fs::rename::write_editor_rename_file(tmp.path(), &names).unwrap();
+    let temp_path = temp_file.path().to_path_buf();
+    crate::open_in_editor(&temp_path, app.editor_command().as_deref()).unwrap();
+    let edited = fs::read_to_string(&temp_path).unwrap();
+    drop(temp_file);
+    assert!(!temp_path.exists());
+
+    app.finish_bulk_rename_editor(&request, &edited);
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::BatchRename {
+            editor_mode: true,
+            error: None,
+            ..
+        })
+    ));
+
+    // Confirm modal with Enter and wait for op completion.
+    app.handle_key(key(KeyCode::Enter));
+    settle(&mut app);
+    assert!(work.join("first.txt").exists());
+    assert!(work.join("second.txt").exists());
+    assert!(!work.join("alpha.txt").exists());
+    assert!(!work.join("beta.txt").exists());
+    assert!(work.join("bad\nname.txt").exists());
+
+    // Undo restores original names.
+    app.handle_key(key(KeyCode::Char('u')));
+    settle(&mut app);
+    assert!(work.join("alpha.txt").exists());
+    assert!(work.join("beta.txt").exists());
+    assert!(!work.join("first.txt").exists());
+    assert!(!work.join("second.txt").exists());
+
+    // Also verify :rename-editor command triggers the same action.
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "rename-editor");
+    assert!(matches!(
+        app.handle_key(key(KeyCode::Enter)),
+        Action::BulkRenameEditor(_)
+    ));
+
+    app.shutdown_workers();
+}
+
+#[test]
+fn dir_sizes_toggle_sorts_by_computed_size_and_preserves_selection() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let small = root.join("alpha_small");
+    let big = root.join("beta_big");
+    fs::create_dir(&small).unwrap();
+    fs::create_dir(&big).unwrap();
+    fs::write(small.join("a.bin"), vec![0u8; 64]).unwrap();
+    fs::write(big.join("b.bin"), vec![0u8; 4096]).unwrap();
+
+    let mut app = settled_app(root);
+    assert!(!app.dir_sizes_enabled);
+    // Select beta_big and sort by size descending (reverse = true).
+    app.select_next();
+    assert_eq!(app.selected_entry().unwrap().name, "beta_big");
+    app.sort.key = crate::fs::SortKey::Size;
+    app.sort.reverse = true;
+    app.apply_sorting();
+    // Toggle dir sizes on via `z`.
+    app.handle_key(key(KeyCode::Char('z')));
+    assert!(app.dir_sizes_enabled);
+
+    // Drain dir-size updates until both directories are cached.
+    let rx = app.dir_size_results().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Ok(update) = rx.recv_timeout(Duration::from_millis(50)) {
+            app.apply_dir_size_update(update);
+        }
+        if app.dir_size_cache().len() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(app.dir_size_cache().len(), 2);
+    // Biggest dir is now first, and selection stayed on beta_big.
+    assert_eq!(app.tab().entries[0].name, "beta_big");
+    assert_eq!(app.tab().entries[1].name, "alpha_small");
+    assert_eq!(app.selected_entry().unwrap().name, "beta_big");
+
+    // Toggle off via `z`.
+    app.handle_key(key(KeyCode::Char('z')));
+    assert!(!app.dir_sizes_enabled);
+    app.shutdown_workers();
+}
+
+#[test]
+fn bookmarks_set_jump_jump_back_and_frecency_z_jump() {
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("alpha");
+    let dir_b = tmp.path().join("beta");
+    let dir_c = tmp.path().join("gamma_target");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+
+    let mut config = Config::default();
+    config.history.frecency = true;
+    let mut app = settled_app_with_config(&dir_a, config);
+    app.set_bookmarks_path(tmp.path().join("bookmarks.toml"));
+    app.set_frecency_path(tmp.path().join("frecency.toml"));
+
+    // Set bookmark 'a' at dir_a via `m` then `a`.
+    app.handle_key(key(KeyCode::Char('m')));
+    app.handle_key(key(KeyCode::Char('a')));
+    assert_eq!(
+        app.bookmarks.get('a'),
+        Some(&crate::fs::normalize_path(&dir_a))
+    );
+
+    // Navigate to dir_b via :cd.
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, &format!("cd {}", dir_b.display()));
+    app.handle_key(key(KeyCode::Enter));
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, crate::fs::normalize_path(&dir_b));
+
+    // Jump back to bookmark 'a' via `'` then `a`.
+    app.handle_key(key(KeyCode::Char('\'')));
+    app.handle_key(key(KeyCode::Char('a')));
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, crate::fs::normalize_path(&dir_a));
+
+    // Jump back to previous directory (dir_b) via `'` then `'`.
+    app.handle_key(key(KeyCode::Char('\'')));
+    app.handle_key(key(KeyCode::Char('\'')));
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, crate::fs::normalize_path(&dir_b));
+
+    // Open :bookmarks view and delete 'a' with 'd'.
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "bookmarks");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(app.views.last(), Some(View::Bookmarks(_))));
+    app.handle_key(key(KeyCode::Char('d')));
+    assert!(app.bookmarks.get('a').is_none());
+    app.handle_key(key(KeyCode::Esc));
+
+    // Record a frecency entry directly (since TempDir may live under /tmp which is excluded).
+    let normalized_c = crate::fs::normalize_path(&dir_c);
+    app.frecency = crate::frecency::parse_frecency(&format!(
+        "version = 1\n[[entries]]\npath = {:?}\nscore = 5.0\nlast_access = {}\n",
+        normalized_c.to_string_lossy(),
+        crate::frecency::now_secs()
+    ))
+    .unwrap();
+
+    // Jump via `:z gamma`.
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "z gamma");
+    app.handle_key(key(KeyCode::Enter));
+    settle(&mut app);
+    assert_eq!(app.tab().cwd, normalized_c);
+
+    // Open interactive `:zi gamma`.
+    app.handle_key(key(KeyCode::Char(':')));
+    type_text(&mut app, "zi gamma");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(app.views.last(), Some(View::Frecency(_))));
+    app.handle_key(key(KeyCode::Esc));
+
     app.shutdown_workers();
 }

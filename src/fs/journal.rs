@@ -192,7 +192,8 @@ fn encode_op(op: &JournalOp) -> String {
             } => {
                 out.push_str("e h ");
                 out.push_str(&encode_normalized_path(path));
-                out.push_str(&format!(" {old_mode} {new_mode}\n"));
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!(" {old_mode} {new_mode}\n"));
             }
             JournalEntry::BatchRenamed { renames } => {
                 out.push_str("e b ");
@@ -465,12 +466,21 @@ fn entry_is_current(entry: &JournalEntry) -> bool {
     }
 }
 
-/// Loads and validates persisted journal operations. Corrupt or stale
-/// operations are discarded/errored rather than replayed blindly.
-pub fn load_journal(path: &Path) -> Result<Vec<JournalOp>, String> {
+/// Result of loading a persisted journal, including how many stale
+/// operations were skipped because their targets or mount roots are gone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadedJournal {
+    pub ops: Vec<JournalOp>,
+    pub stale_count: usize,
+}
+
+/// Loads and validates persisted journal operations. Corrupt operations fail;
+/// stale operations are skipped and counted in `stale_count` so callers can
+/// report them rather than dropping them silently.
+pub fn load_journal_detailed(path: &Path) -> Result<LoadedJournal, String> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(LoadedJournal::default()),
         Err(err) => return Err(format!("{}: {err}", path.display())),
     };
     if !metadata.is_file() {
@@ -481,10 +491,26 @@ pub fn load_journal(path: &Path) -> Result<Vec<JournalOp>, String> {
     }
     let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
     let ops = parse_journal(&text)?;
-    Ok(ops
-        .into_iter()
-        .filter(|op| !op.entries.is_empty() && op.entries.iter().all(entry_is_current))
-        .collect())
+    let mut current = Vec::with_capacity(ops.len());
+    let mut stale_count = 0;
+    for op in ops {
+        if !op.entries.is_empty() && op.entries.iter().all(entry_is_current) {
+            current.push(op);
+        } else {
+            stale_count += 1;
+        }
+    }
+    Ok(LoadedJournal {
+        ops: current,
+        stale_count,
+    })
+}
+
+/// Loads and validates persisted journal operations. Corrupt or stale
+/// operations are discarded/errored rather than replayed blindly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn load_journal(path: &Path) -> Result<Vec<JournalOp>, String> {
+    load_journal_detailed(path).map(|loaded| loaded.ops)
 }
 
 /// Persists the newest bounded set of journal operations atomically.
@@ -709,6 +735,35 @@ mod tests {
         save_journal(&path, std::slice::from_ref(&trash_op)).unwrap();
         let loaded = load_journal(&path).unwrap();
         assert_eq!(loaded, vec![trash_op]);
+
+        // Persisted per-mount trash entry whose mount/trash root disappears
+        // must be reported as stale via `load_journal_detailed`, never
+        // silently dropped or re-created.
+        let mount_root = tmp.path().join("usb/.Trash-1000");
+        let mount_file = tmp.path().join("usb/clip.txt");
+        fs::create_dir_all(tmp.path().join("usb")).unwrap();
+        fs::write(&mount_file, b"clip").unwrap();
+        let mount_rec = crate::fs::trash::move_to_trash_with_topdir(
+            &mount_file,
+            &mount_root,
+            Some(&tmp.path().join("usb")),
+        )
+        .unwrap();
+        let mount_op = JournalOp {
+            label: "trash".to_string(),
+            entries: vec![JournalEntry::Trashed {
+                original: mount_rec.original,
+                trashed: mount_rec.trashed,
+                info: mount_rec.info,
+            }],
+        };
+        let mount_journal = tmp.path().join("mount-journal");
+        save_journal(&mount_journal, &[mount_op]).unwrap();
+        fs::remove_dir_all(&mount_root).unwrap();
+        let detailed = load_journal_detailed(&mount_journal).unwrap();
+        assert!(detailed.ops.is_empty());
+        assert_eq!(detailed.stale_count, 1);
+        assert!(!mount_root.exists());
     }
 
     #[test]

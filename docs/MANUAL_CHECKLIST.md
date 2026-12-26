@@ -37,6 +37,7 @@ Use this checklist for release smoke testing on real terminal emulators.
 - [ ] Copy/move/delete batch with progress bar and `Esc` cancellation; partial copy cleanup leaves consistent state
 - [ ] Conflict modal skip/overwrite/rename and apply-to-all; overwrite uses atomic replace
 - [ ] Trash delete + `Alt+d` permanent confirmation; verify `.trashinfo` metadata
+- [ ] Per-filesystem trash on a USB stick or separate mount: verify `.Trash-$uid` (or `.Trash/$uid`) creation with relative `Path=`, visibility in `:trash list`, restore, and `[delete] cross_device_trash = "refuse"` on a read-only mount
 - [ ] Undo/redo for create, rename, move, copy, trash, duplicate, chmod, symlink, batch rename
 - [ ] Batch rename live preview and invalid regex/template errors
 - [ ] Permissions modal, symlink creation, touch, duplicate

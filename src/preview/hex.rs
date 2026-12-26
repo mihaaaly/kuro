@@ -51,7 +51,7 @@ pub fn read_hex_page(path: &Path, offset: u64, rows: usize) -> io::Result<HexPag
     }
     file.seek(SeekFrom::Start(aligned))?;
     let available = file_size.saturating_sub(aligned).min(want);
-    let mut bytes = Vec::with_capacity(available as usize);
+    let mut bytes = Vec::with_capacity(usize::try_from(available).unwrap_or(usize::MAX));
     file.take(available).read_to_end(&mut bytes)?;
     Ok(HexPage {
         path: path.to_path_buf(),
@@ -117,7 +117,7 @@ fn parse_escaped_bytes(input: &str) -> Option<Vec<u8>> {
         if bytes[idx] == b'\\' && idx + 3 < bytes.len() && matches!(bytes[idx + 1], b'x' | b'X') {
             let hi = (bytes[idx + 2] as char).to_digit(16)?;
             let lo = (bytes[idx + 3] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
+            out.push(u8::try_from((hi << 4) | lo).ok()?);
             idx += 4;
         } else {
             // Copy one full UTF-8 scalar from the original string.
@@ -164,7 +164,8 @@ pub fn find_bytes(
             return Ok(None);
         }
         let remaining = max_scan - scanned;
-        let to_read = remaining.min(SEARCH_CHUNK_BYTES as u64) as usize;
+        let to_read =
+            usize::try_from(remaining.min(SEARCH_CHUNK_BYTES as u64)).unwrap_or(SEARCH_CHUNK_BYTES);
         let mut chunk = vec![0u8; to_read];
         let read = file.read(&mut chunk)?;
         if read == 0 {
@@ -211,7 +212,7 @@ pub fn format_row(row: &[u8]) -> (String, String) {
     let mut ascii = String::with_capacity(HEX_BYTES_PER_ROW);
     for idx in 0..HEX_BYTES_PER_ROW {
         if let Some(&byte) = row.get(idx) {
-            hex.push_str(&format!("{byte:02x} "));
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x} "));
             ascii.push(if (0x20..=0x7e).contains(&byte) {
                 byte as char
             } else {

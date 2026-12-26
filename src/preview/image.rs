@@ -84,7 +84,7 @@ impl ImagePreview {
     pub fn lock_state(&self) -> MutexGuard<'_, StatefulProtocol> {
         self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -208,15 +208,15 @@ impl ImagePreviewer {
     pub fn clear_decoded(&self) {
         self.decoded
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.gif_frames
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.metadata
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
@@ -232,7 +232,7 @@ impl ImagePreviewer {
             let mut cache = self
                 .gif_frames
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(frames) = cache.get(path) {
                 return Ok(Some(Arc::clone(frames)));
             }
@@ -241,7 +241,7 @@ impl ImagePreviewer {
         let mut cache = self
             .gif_frames
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.put(path.to_path_buf(), Arc::clone(&frames));
         Ok(Some(frames))
     }
@@ -254,7 +254,7 @@ impl ImagePreviewer {
     ) -> Result<Arc<DynamicImage>, String> {
         let quarter_turns = rotation % 4;
         let gif = self.gif_frames_for(path)?;
-        let frame_count = gif.as_ref().map(|gif| gif.frames.len()).unwrap_or(1);
+        let frame_count = gif.as_ref().map_or(1, |gif| gif.frames.len());
         let frame = if frame_count == 0 {
             0
         } else {
@@ -265,7 +265,7 @@ impl ImagePreviewer {
             let mut cache = self
                 .decoded
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(image) = cache.get(&key) {
                 return Ok(Arc::clone(image));
             }
@@ -294,7 +294,7 @@ impl ImagePreviewer {
         let mut cache = self
             .decoded
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.put(key, Arc::clone(&image));
         Ok(image)
     }
@@ -304,7 +304,7 @@ impl ImagePreviewer {
             let cache = self
                 .metadata
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(info) = cache.peek(path) {
                 return Some(Arc::clone(info));
             }
@@ -313,7 +313,7 @@ impl ImagePreviewer {
         let mut cache = self
             .metadata
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.put(path.to_path_buf(), Arc::clone(&info));
         Some(info)
     }
@@ -344,9 +344,7 @@ impl ImagePreviewer {
         params: &ViewerRenderParams,
     ) -> Result<ViewerImage, String> {
         let gif_count = if is_gif_path(path) {
-            self.gif_frames_for(path)?
-                .map(|gif| gif.frames.len())
-                .unwrap_or(0)
+            self.gif_frames_for(path)?.map_or(0, |gif| gif.frames.len())
         } else {
             1
         };
@@ -354,7 +352,7 @@ impl ImagePreviewer {
         let frame = params.frame % frame_count;
         let source = self.cached_decoded(path, params.rotation % 4, frame)?;
         let metadata = self.metadata_for(path, (source.width().max(1), source.height().max(1)));
-        let mut rendered = self.render_viewer_dynamic(path, source, params)?;
+        let mut rendered = self.render_viewer_dynamic(path, &source, params)?;
         rendered.frame = frame;
         rendered.frame_count = frame_count;
         rendered.metadata = metadata.map(|info| (*info).clone());
@@ -366,7 +364,7 @@ impl ImagePreviewer {
     pub fn render_viewer_dynamic(
         &self,
         label: &Path,
-        source: Arc<DynamicImage>,
+        source: &DynamicImage,
         params: &ViewerRenderParams,
     ) -> Result<ViewerImage, String> {
         if params.viewport.width == 0 || params.viewport.height == 0 {
@@ -399,7 +397,7 @@ impl ImagePreviewer {
         };
 
         let (output, effective_pan) =
-            render_view_image(&source, (viewport_w, viewport_h), scale, params.pan);
+            render_view_image(source, (viewport_w, viewport_h), scale, params.pan);
 
         let mut protocol = self.picker.new_resize_protocol(output);
         let resize = Resize::Fit(None);
@@ -596,8 +594,7 @@ pub fn probe_image_metadata(path: &Path, source_size: (u32, u32)) -> Option<Imag
 fn image_format_label(path: &Path) -> String {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_uppercase)
-        .unwrap_or_else(|| "Image".to_string())
+        .map_or_else(|| "Image".to_string(), str::to_ascii_uppercase)
 }
 
 fn decode_image(path: &Path) -> Result<DynamicImage, String> {
@@ -623,11 +620,11 @@ fn render_view_image(
     let (vp_w, vp_h) = (i64::from(viewport_px.0), i64::from(viewport_px.1));
     let source_w = source.width().max(1);
     let source_h = source.height().max(1);
-    let sw = ((f64::from(source_w) * scale).round() as i64).max(1);
-    let sh = ((f64::from(source_h) * scale).round() as i64).max(1);
+    let sw = float_to_i64((f64::from(source_w) * scale).round()).max(1);
+    let sh = float_to_i64((f64::from(source_h) * scale).round()).max(1);
 
-    let max_pan_x = ((sw - vp_w).max(0) / 2) as i32;
-    let max_pan_y = ((sh - vp_h).max(0) / 2) as i32;
+    let max_pan_x = i32::try_from((sw - vp_w).max(0) / 2).unwrap_or(i32::MAX);
+    let max_pan_y = i32::try_from((sh - vp_h).max(0) / 2).unwrap_or(i32::MAX);
     let pan_x = pan.0.clamp(-max_pan_x, max_pan_x);
     let pan_y = pan.1.clamp(-max_pan_y, max_pan_y);
     let left = (vp_w - sw) / 2 + i64::from(pan_x);
@@ -635,22 +632,34 @@ fn render_view_image(
 
     let mut output = RgbaImage::from_pixel(viewport_px.0, viewport_px.1, Rgba([0, 0, 0, 0]));
 
-    let vis_x0 = left.max(0).min(vp_w) as u32;
-    let vis_x1 = (left + sw).max(0).min(vp_w) as u32;
-    let vis_y0 = top.max(0).min(vp_h) as u32;
-    let vis_y1 = (top + sh).max(0).min(vp_h) as u32;
+    let vis_x0 = u32::try_from(left.clamp(0, vp_w)).unwrap_or(0);
+    let vis_x1 = u32::try_from((left + sw).clamp(0, vp_w)).unwrap_or(viewport_px.0);
+    let vis_y0 = u32::try_from(top.clamp(0, vp_h)).unwrap_or(0);
+    let vis_y1 = u32::try_from((top + sh).clamp(0, vp_h)).unwrap_or(viewport_px.1);
     if vis_x0 >= vis_x1 || vis_y0 >= vis_y1 {
         return (DynamicImage::ImageRgba8(output), (pan_x, pan_y));
     }
 
-    let src_x0 = (((f64::from(vis_x0) - left as f64) / scale).floor() as i64)
-        .clamp(0, i64::from(source_w) - 1) as u32;
-    let src_y0 = (((f64::from(vis_y0) - top as f64) / scale).floor() as i64)
-        .clamp(0, i64::from(source_h) - 1) as u32;
-    let src_x1 = (((f64::from(vis_x1) - left as f64) / scale).ceil() as i64)
-        .clamp(i64::from(src_x0) + 1, i64::from(source_w)) as u32;
-    let src_y1 = (((f64::from(vis_y1) - top as f64) / scale).ceil() as i64)
-        .clamp(i64::from(src_y0) + 1, i64::from(source_h)) as u32;
+    let src_x0 = u32::try_from(
+        float_to_i64(((f64::from(vis_x0) - left as f64) / scale).floor())
+            .clamp(0, i64::from(source_w) - 1),
+    )
+    .unwrap_or(0);
+    let src_y0 = u32::try_from(
+        float_to_i64(((f64::from(vis_y0) - top as f64) / scale).floor())
+            .clamp(0, i64::from(source_h) - 1),
+    )
+    .unwrap_or(0);
+    let src_x1 = u32::try_from(
+        float_to_i64(((f64::from(vis_x1) - left as f64) / scale).ceil())
+            .clamp(i64::from(src_x0) + 1, i64::from(source_w)),
+    )
+    .unwrap_or(source_w);
+    let src_y1 = u32::try_from(
+        float_to_i64(((f64::from(vis_y1) - top as f64) / scale).ceil())
+            .clamp(i64::from(src_y0) + 1, i64::from(source_h)),
+    )
+    .unwrap_or(source_h);
     let crop_w = src_x1 - src_x0;
     let crop_h = src_y1 - src_y0;
     let dst_w = vis_x1 - vis_x0;
@@ -660,6 +669,11 @@ fn render_view_image(
     let rgba = resized.to_rgba8();
     image::imageops::overlay(&mut output, &rgba, i64::from(vis_x0), i64::from(vis_y0));
     (DynamicImage::ImageRgba8(output), (pan_x, pan_y))
+}
+
+#[allow(clippy::cast_possible_truncation)] // finite pixel coordinate bounded by image/viewport size
+fn float_to_i64(value: f64) -> i64 {
+    value as i64
 }
 
 #[cfg(test)]

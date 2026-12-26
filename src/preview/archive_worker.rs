@@ -93,13 +93,13 @@ impl ArchiveWorker {
             .name("archive-worker".into())
             .spawn(move || {
                 worker_loop(
-                    picker,
-                    wake_rx,
-                    worker_slot,
-                    extract_rx,
-                    result_tx,
-                    worker_cancel,
-                    worker_stop,
+                    &picker,
+                    &wake_rx,
+                    &worker_slot,
+                    &extract_rx,
+                    &result_tx,
+                    &worker_cancel,
+                    &worker_stop,
                 )
             })
             .expect("failed to spawn archive worker thread");
@@ -160,7 +160,7 @@ impl ArchiveWorker {
         let mut slot = self
             .pending_slot
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
     }
 
@@ -169,7 +169,7 @@ impl ArchiveWorker {
             let mut slot = self
                 .pending_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(request);
         }
         if let Some(tx) = &self.wake_tx {
@@ -218,13 +218,13 @@ impl Drop for ArchiveWorker {
 }
 
 fn worker_loop(
-    picker: Picker,
-    wake_rx: Receiver<()>,
-    pending_slot: Arc<Mutex<Option<ArchiveRequest>>>,
-    extract_rx: Receiver<ArchiveRequest>,
-    result_tx: Sender<ArchiveResult>,
-    cancel_extract: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    picker: &Picker,
+    wake_rx: &Receiver<()>,
+    pending_slot: &Arc<Mutex<Option<ArchiveRequest>>>,
+    extract_rx: &Receiver<ArchiveRequest>,
+    result_tx: &Sender<ArchiveResult>,
+    cancel_extract: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -238,16 +238,16 @@ fn worker_loop(
                 let request = {
                     let mut slot = pending_slot
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     slot.take()
                 };
                 if let Some(request) = request
                     && !process_request(
-                        &picker,
+                        picker,
                         request,
-                        &result_tx,
-                        &cancel_extract,
-                        &stop,
+                        result_tx,
+                        cancel_extract,
+                        stop,
                     )
                 {
                     return;
@@ -257,7 +257,7 @@ fn worker_loop(
                 let Ok(request) = message else {
                     break;
                 };
-                if !process_request(&picker, request, &result_tx, &cancel_extract, &stop) {
+                if !process_request(picker, request, result_tx, cancel_extract, stop) {
                     return;
                 }
             },

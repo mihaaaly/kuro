@@ -14,9 +14,10 @@ curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scrip
 ```
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds
-`kuro-<target>.tar.gz` archives for Linux (x86_64 and aarch64) and macOS (Intel and
-Apple Silicon)
-and attaches them to the GitHub release.
+`kuro-<target>.tar.gz` archives with `--locked` for Linux (x86_64 and aarch64) and
+macOS (Intel and Apple Silicon), generates a `SHA256SUMS` file, and attaches them to
+the GitHub release. `scripts/install.sh` verifies the downloaded tarball against
+`SHA256SUMS` whenever `sha256sum` or `shasum` is available.
 
 ## Build and install
 
@@ -36,7 +37,7 @@ install -Dm755 target/release/kuro ~/.local/bin/kuro
 
 Requirements for building:
 
-- Stable Rust toolchain with Rust 2024 edition support
+- Stable Rust toolchain meeting the MSRV (`rust-version = "1.91"` in `Cargo.toml`)
 - C compiler and `make` for bundled compression crates (`flate2`, `xz2`, `zstd`)
 - Optional runtime tools: `pdftoppm`/`pdftotext`/`pdfinfo` (poppler-utils) for PDF
   rendering/text fallback, and terminal players/viewers only if you configure them
@@ -59,9 +60,8 @@ kuro-<version>/
 └── scripts/
 ```
 
-`git archive --prefix=kuro-0.2.0/ HEAD | gzip > kuro-0.2.0.tar.gz` creates a clean
-archive from a tagged commit (or use `cargo package` after setting a `repository`
-field in `Cargo.toml` if publishing to crates.io).
+`git archive --prefix=kuro-0.3.0/ HEAD | gzip > kuro-0.3.0.tar.gz` creates a clean
+archive from a tagged commit (or use `cargo package` if publishing to crates.io).
 
 ## System install layout
 
@@ -94,7 +94,7 @@ The man page renders with `man ./man/kuro.1` (or `groff -man -Tutf8 man/kuro.1`)
 ```bash
 # Maintainer: Your Name <you@example.com>
 pkgname=kuro
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Fast terminal-native file manager with asynchronous previews"
 arch=('x86_64' 'aarch64')
@@ -151,7 +151,7 @@ viewer falls back to metadata.
 class Kuro < Formula
   desc "Fast terminal-native file manager with asynchronous previews"
   homepage "https://github.com/mihaaaly/kuro"
-  url "https://github.com/mihaaaly/kuro/archive/refs/tags/v0.2.0.tar.gz"
+  url "https://github.com/mihaaaly/kuro/archive/refs/tags/v0.3.0.tar.gz"
   sha256 "REPLACE_WITH_ARCHIVE_SHA256"
   license "MIT"
 

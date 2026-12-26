@@ -19,6 +19,7 @@ active bindings, including your custom remaps and custom actions (see
 | `Home` | `first` | first entry |
 | `G` | `last` | last entry |
 | `.` | `toggle_hidden` | toggle hidden files |
+| `z` | `toggle_dir_sizes` | toggle directory sizes |
 | `a` | `new_entry` | new file or directory |
 | `r` | `rename` | rename entry |
 | `y` | `copy` | copy to file clipboard |
@@ -31,10 +32,12 @@ active bindings, including your custom remaps and custom actions (see
 | `u` | `undo` | undo operation |
 | `U` | `redo` | redo operation |
 | `B` | `batch_rename` | batch rename marked entries |
+| `E` | `bulk_rename_editor` | bulk rename in $EDITOR |
 | `P` | `permissions` | change permissions |
 | `L` | `symlink` | create symbolic link |
 | `T` | `touch` | touch entry |
 | `Y` | `copy_path` | copy path to terminal clipboard |
+| `Alt+s` | `send_to_pane` | send paths to tmux pane |
 | `/` | `filter` | filter current directory |
 | `n` | `next_match` | next filter match |
 | `N` | `previous_match` | previous filter match |
@@ -45,6 +48,8 @@ active bindings, including your custom remaps and custom actions (see
 | `:` | `command` | command mode (:cd, :tabnew, :sort, ...) |
 | `~` | `jump_home` | jump to home directory |
 | `Alt+r` | `jump_root` | jump to project root |
+| `m` | `bookmark_set` | set directory bookmark |
+| `'` | `bookmark_jump` | jump to directory bookmark |
 | `Alt+g` | `toggle_diff` | toggle git diff preview |
 | `t` | `new_tab` | new tab |
 | `w` | `close_tab` | close tab |
@@ -93,6 +98,13 @@ Press `:` to open the command line.
 | `:select <path>` | Move the selection to an entry in the current directory. |
 | `:root` | Jump to the nearest project root (`.git`, `Cargo.toml`, `package.json`, `pyproject.toml`, or `go.mod`). The `jump_root` action (default `Alt+r`) does the same. |
 | `:trash list` | Open the trash view listing trashed entries with restore and conflict handling. |
+| `:rename-editor` | Open marked entries (or all visible entries) in `$EDITOR` for bulk renaming with confirmation preview. |
+| `:bookmark <char> [path]` | Save `path` (or the current directory) to bookmark slot `a-z` or `0-9`. |
+| `:bookmarks` | Open the bookmarks list view (`Enter` to jump, `d` to delete). |
+| `:jump <char>` | Jump to bookmark slot `a-z`/`0-9`, or `'` for the previous directory. |
+| `:z <query...>` | Jump to the highest-ranked frecency directory matching all query tokens in order. |
+| `:zi [query]` | Open the interactive frecency jump list, optionally pre-filtered by `query`. |
+| `:send [target]` | Paste marked (or selected) paths into a tmux pane without suspending kuro or sending `Enter`. |
 | `:shell <cmd>` | Suspend the TUI and run `cmd` through `sh -c` in the current directory. |
 | `:q`, `:quit` | Quit kuro. |
 

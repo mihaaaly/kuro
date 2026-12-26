@@ -15,7 +15,7 @@ Install kuro.
 Usage: install.sh [OPTIONS]
 
 Options:
-  -v, --version <TAG>   Install a specific release (e.g. v0.2.0); default: latest
+  -v, --version <TAG>   Install a specific release (e.g. v0.3.0); default: latest
   -d, --dir <DIR>       Install directory (default: $HOME/.local/bin)
   -h, --help            Show this help
 
@@ -27,7 +27,7 @@ Environment:
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh | sh
-  sh scripts/install.sh --dir ~/.local/bin --version v0.2.0
+  sh scripts/install.sh --dir ~/.local/bin --version v0.3.0
 USAGE
 }
 
@@ -114,15 +114,45 @@ case "$VERSION" in
     ;;
 esac
 
-if [ -n "$TARGET" ]; then
-  if [ -z "$TAG" ]; then
-    URL="${BASE_URL}/latest/download/kuro-${TARGET}.tar.gz"
+verify_checksum() {
+  archive="$1"
+  asset_name="$2"
+  sums_file="$3"
+  expected="$(awk -v name="$asset_name" '$2 == name || $2 == "*" name { print $1; exit }' "$sums_file")"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$archive" | awk '{ print $1 }')"
   else
-    URL="${BASE_URL}/download/${TAG}/kuro-${TARGET}.tar.gz"
+    printf 'Warning: sha256sum/shasum not found; skipping checksum verification.\n' >&2
+    return 0
+  fi
+  if [ "$actual" != "$expected" ]; then
+    die "SHA256 checksum mismatch for ${asset_name} (expected ${expected}, got ${actual})"
+  fi
+  printf 'Verified SHA256 checksum for %s\n' "$asset_name"
+}
+
+if [ -n "$TARGET" ]; then
+  ASSET="kuro-${TARGET}.tar.gz"
+  if [ -z "$TAG" ]; then
+    URL="${BASE_URL}/latest/download/${ASSET}"
+    SUMS_URL="${BASE_URL}/latest/download/SHA256SUMS"
+  else
+    URL="${BASE_URL}/download/${TAG}/${ASSET}"
+    SUMS_URL="${BASE_URL}/download/${TAG}/SHA256SUMS"
   fi
 
   printf 'Downloading kuro (%s) for %s...\n' "$VERSION" "$TARGET"
   if download "$URL" "$TMP_DIR/kuro.tar.gz" 2>/dev/null; then
+    if download "$SUMS_URL" "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
+      verify_checksum "$TMP_DIR/kuro.tar.gz" "$ASSET" "$TMP_DIR/SHA256SUMS"
+    else
+      printf 'Warning: SHA256SUMS not available for %s; skipping checksum verification.\n' "$VERSION" >&2
+    fi
     mkdir -p "$TMP_DIR/extract"
     if tar -xzf "$TMP_DIR/kuro.tar.gz" -C "$TMP_DIR/extract" 2>/dev/null \
       && [ -f "$TMP_DIR/extract/kuro" ]; then

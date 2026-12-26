@@ -37,6 +37,7 @@ dirs_first = true
 tabs = 1                      # 1-8
 preview = true
 parent = true
+dir_sizes = false             # compute recursive apparent directory sizes (toggle with z)
 
 [preview]
 text_max_bytes = 65536        # 1-8388608 (default 64 KiB)
@@ -46,6 +47,7 @@ pdf_cache_pages = 4           # 1-32
 
 [delete]
 use_trash = true              # false makes the default delete key permanent
+cross_device_trash = "home"   # home | refuse when per-mount trash cannot be created
 
 [git]
 show_status = false           # git status badges next to entries
@@ -60,9 +62,14 @@ max_files = 20000
 
 [history]
 persist_journal = false       # persist undo journal across runs
+frecency = false              # record visited directories for :z / :zi jumps
 
 [session]
 restore = false               # restore tabs/history/sort/theme/commands on startup
+
+[tmux]
+target = "{last}"             # default tmux pane target for Alt+s / :send
+path_style = "relative"       # relative | absolute
 
 [theme]
 name = "default"              # default/dark | light | high-contrast | solarized
@@ -124,6 +131,7 @@ command = ["mpv", "--vo=tct", "{path}"]
 | `preview.image_cache_entries` | integer | `8` | Decoded image/GIF cache capacity, `1`–`64`. |
 | `preview.pdf_cache_pages` | integer | `4` | Rendered PDF page cache capacity, `1`–`32`. |
 | `delete.use_trash` | bool | `true` | `false` makes the default delete action ask for permanent deletion. `Alt+d` is always permanent. |
+| `delete.cross_device_trash` | string | `"home"` | Fallback when a per-mount trash directory cannot be created (e.g. read-only mount): `home` (copy into home trash) or `refuse` (abort and suggest permanent delete). |
 | `git.show_status` | bool | `false` | Show compact git status badges (`M`, `A`, `?`, `!`) next to entries. Refreshed only on directory loads and filesystem events; ignored entries are omitted and non-repositories are a no-op. |
 | `git.diff_preview` | bool | `false` | Enable diff preview for files modified in git. Toggle it at runtime with `toggle_diff` (default `Alt+g`). |
 | `search.engine` | string | `"builtin"` | Content-search backend: `builtin` (default) or `ripgrep` (`rg` on `PATH`); falls back to builtin when `rg` is unavailable. |
@@ -146,14 +154,33 @@ available on `PATH` using the same result model and falls back to the built-in w
 otherwise. Results open at the matched line with `Enter`; `Space` marks hit files for
 batch operations.
 
-## Trash view
+## Trash view and per-filesystem trash
 
-Run `:trash list` to open the trash view. It lists valid freedesktop trash entries,
-newest deletion date first, with their original paths. `Enter` restores the selected
-entry; when the original path exists again, the normal conflict modal offers skip,
-rename to a unique restored name, or overwrite. `r` refreshes the listing and `Esc`/`q`
-closes the view. The state directory honors `XDG_STATE_HOME` (falling back to
-`~/.local/state`), and `KURO_TRASH_DIR` overrides the trash root.
+On Linux and other non-macOS Unix systems, kuro follows the freedesktop.org Trash
+specification when selecting a trash root for each item:
+
+1. Items on the same filesystem (`st_dev`) as the home trash
+   (`$XDG_DATA_HOME/Trash`, or `KURO_TRASH_DIR` when set) use the home trash.
+2. Items on another filesystem use `$topdir/.Trash/$uid` when `$topdir/.Trash` exists
+   as a real directory with the sticky bit set, or `$topdir/.Trash-$uid` otherwise
+   (created with mode `0700`, owned by the current user, never following symlinks).
+   Per-mount `.trashinfo` files store `Path=` relative to `$topdir`.
+3. If neither per-mount trash directory can be used (for example on a read-only or
+   restricted mount), `[delete] cross_device_trash` controls the fallback: `"home"`
+   (default) copies into the home trash, while `"refuse"` aborts with an error
+   suggesting `delete_permanent`.
+
+On macOS, kuro always uses `~/.Trash` (native Finder trash integration is out of
+scope).
+
+Run `:trash list` to open the trash view. On Linux it lists valid entries across the
+home trash and existing per-mount trash roots on mounted non-pseudo filesystems,
+newest deletion date first, with each entry's original path, deletion timestamp, and
+origin trash root. `Enter` restores the selected entry; when the original path exists
+again, the normal conflict modal offers skip, rename to a unique restored name, or
+overwrite. `r` refreshes the listing and `Esc`/`q` closes the view. The state
+directory honors `XDG_STATE_HOME` (falling back to `~/.local/state`), and
+`KURO_TRASH_DIR` overrides the home trash root.
 
 ## Session persistence
 
@@ -218,9 +245,9 @@ Built-in action names are:
 `quit`, `cancel`, `move_down`, `move_up`, `parent`, `enter`, `history_back`,
 `history_forward`, `first`, `last`, `toggle_hidden`, `new_entry`, `rename`, `copy`,
 `copy_names`, `cut`, `paste`, `duplicate`, `trash`, `delete_permanent`, `undo`,
-`redo`, `batch_rename`, `permissions`, `symlink`, `touch`, `copy_path`, `filter`,
+`redo`, `batch_rename`, `bulk_rename_editor`, `permissions`, `symlink`, `touch`, `copy_path`, `send_to_pane`, `filter`,
 `next_match`, `previous_match`, `search`, `content_search`, `hex_view`, `help`, `command`, `jump_home`,
-`jump_root`, `toggle_diff`, `new_tab`, `close_tab`, `next_tab`, `previous_tab`, `sort_key`, `sort_reverse`,
+`jump_root`, `bookmark_set`, `bookmark_jump`, `toggle_diff`, `new_tab`, `close_tab`, `next_tab`, `previous_tab`, `sort_key`, `sort_reverse`,
 `sort_dirs_first`, `toggle_mark`, `range_select`, `mark_all`, `invert_marks`,
 `clear_marks`, `toggle_mouse`, `preview_scroll_down`, `preview_scroll_up`,
 `preview_page_next`, `preview_page_previous`.
@@ -383,6 +410,17 @@ command = ["chafa", "{path}"]
 [external.pdf]
 command = ["pdftoppm", "-png", "-singlefile", "{path}", "/tmp/kuro-pdf"]
 ```
+
+## Bookmarks & frecency (privacy note)
+
+- **Bookmarks** are written on demand (when you press `m <key>` or run `:bookmark`) to
+  `$XDG_STATE_HOME/kuro/bookmarks.toml` (mode `0600`, max 36 slots `a-z`/`0-9`). Delete
+  individual entries in `:bookmarks` (`d`) or remove the file to clear them all.
+- **Frecency** is **opt-in** (`[history] frecency = false` by default). When enabled,
+  visited directory paths, visit scores, and last-access timestamps are stored in
+  `$XDG_STATE_HOME/kuro/frecency.toml` (mode `0600`, capped at 1000 entries with
+  zoxide-style aging). Paths under `/tmp` and trash roots are never recorded. To disable
+  or clear frecency history, set `frecency = false` and remove `frecency.toml`.
 
 ## Environment variables
 

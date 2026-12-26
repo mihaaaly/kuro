@@ -79,12 +79,12 @@ impl SearchWorker {
             .name("search-worker".into())
             .spawn(move || {
                 worker_loop(
-                    walk,
-                    wake_rx,
-                    thread_slot,
-                    results_tx,
-                    thread_generation,
-                    thread_stop,
+                    &walk,
+                    &wake_rx,
+                    &thread_slot,
+                    &results_tx,
+                    &thread_generation,
+                    &thread_stop,
                 );
             })
             .expect("failed to spawn search worker thread");
@@ -108,7 +108,7 @@ impl SearchWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(SearchRequest {
                 generation,
                 root: root.to_path_buf(),
@@ -127,7 +127,7 @@ impl SearchWorker {
         let mut slot = self
             .slot
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
     }
 
@@ -146,7 +146,7 @@ impl SearchWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         self.wake_tx.take();
@@ -169,12 +169,12 @@ impl Drop for SearchWorker {
 }
 
 fn worker_loop(
-    walk: Arc<Walk>,
-    wake_rx: Receiver<()>,
-    slot: Arc<Mutex<Option<SearchRequest>>>,
-    results_tx: Sender<SearchUpdate>,
-    current_generation: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    walk: &Arc<Walk>,
+    wake_rx: &Receiver<()>,
+    slot: &Arc<Mutex<Option<SearchRequest>>>,
+    results_tx: &Sender<SearchUpdate>,
+    current_generation: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -185,7 +185,9 @@ fn worker_loop(
                 return;
             }
             let request = {
-                let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut slot = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
             let Some(request) = request else {
@@ -198,15 +200,15 @@ fn worker_loop(
                 &request.root,
                 &request.query,
                 request.generation,
-                &current_generation,
-                &stop,
-                &results_tx,
+                current_generation,
+                stop,
+                results_tx,
             );
             if let Err(error) = result
                 && request.generation == current_generation.load(Ordering::SeqCst)
             {
                 let _ = send_search_update(
-                    &results_tx,
+                    results_tx,
                     SearchUpdate {
                         generation: request.generation,
                         matches: Vec::new(),
@@ -214,8 +216,8 @@ fn worker_loop(
                         truncated: false,
                         error: Some(error),
                     },
-                    &current_generation,
-                    &stop,
+                    current_generation,
+                    stop,
                 );
             }
         }

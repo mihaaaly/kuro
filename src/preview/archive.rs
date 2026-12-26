@@ -188,10 +188,10 @@ pub fn normalize_entry_path(raw: &str) -> Option<String> {
 }
 
 fn single_stream_name(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "archive".to_string());
+    let name = path.file_name().map_or_else(
+        || "archive".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     for suffix in [".gz", ".xz", ".zst", ".zstd", ".GZ", ".XZ"] {
         if let Some(stripped) = name.strip_suffix(suffix)
             && !stripped.is_empty()

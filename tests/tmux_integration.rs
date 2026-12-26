@@ -223,7 +223,12 @@ fn tmux_image_viewer_falls_back_to_halfblocks() {
     fs::create_dir(&work).unwrap();
     let png = work.join("sample.png");
     let image = image::RgbaImage::from_fn(16, 16, |x, y| {
-        image::Rgba([(x * 16) as u8, (y * 16) as u8, 180, 255])
+        image::Rgba([
+            u8::try_from(x * 16).unwrap(),
+            u8::try_from(y * 16).unwrap(),
+            180,
+            255,
+        ])
     });
     image::DynamicImage::ImageRgba8(image).save(&png).unwrap();
     let config = write_config(tmp.path(), "");
@@ -289,6 +294,125 @@ fn tmux_editor_round_trip_restores_tui() {
     }
     assert!(fs::read_to_string(&file).unwrap().contains("edited"));
     session.send_named("q");
+    session.wait_gone(Duration::from_secs(5));
+}
+
+#[test]
+fn tmux_bulk_rename_editor_round_trip_restores_tui() {
+    if !tmux_available() {
+        eprintln!("skipping tmux test: tmux not installed");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("one.txt"), b"1").unwrap();
+    fs::write(work.join("two.txt"), b"2").unwrap();
+    let script = tmp.path().join("bulk-editor.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nsed -i 's/one.txt/uno.txt/; s/two.txt/dos.txt/' \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = write_config(tmp.path(), &format!("editor = \"{}\"\n", script.display()));
+
+    let session = TmuxSession::launch(&config, &work, 100, 30);
+    session.wait_for(TIMEOUT, |capture| {
+        capture.contains("one.txt") && capture.contains("two.txt")
+    });
+    session.send_named("E");
+    session.wait_for(TIMEOUT, |capture| {
+        capture.contains("Bulk rename ($EDITOR)") && capture.contains("one.txt -> uno.txt")
+    });
+    session.send_named("Enter");
+    session.wait_for(TIMEOUT, |capture| {
+        capture.contains("uno.txt") && capture.contains("dos.txt") && capture.contains("Current:")
+    });
+    assert!(work.join("uno.txt").exists());
+    assert!(work.join("dos.txt").exists());
+    assert!(!work.join("one.txt").exists());
+    assert!(!work.join("two.txt").exists());
+
+    session.send_named("q");
+    session.wait_gone(Duration::from_secs(5));
+}
+
+#[test]
+fn tmux_send_to_pane_pastes_quoted_relative_paths_without_enter() {
+    if !tmux_available() {
+        eprintln!("skipping tmux test: tmux not installed");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("alpha.txt"), b"a").unwrap();
+    fs::write(work.join("my file.txt"), b"b").unwrap();
+    let config = write_config(tmp.path(), "");
+
+    let session = TmuxSession::launch(&config, &work, 120, 30);
+    session.wait_for(TIMEOUT, |capture| {
+        capture.contains("alpha.txt") && capture.contains("my file.txt")
+    });
+
+    // Split a neighbouring pane running `cat` in `work`, then focus back to
+    // kuro's pane so `{last}` points at the `cat` pane.
+    let split = session.run(&[
+        "split-window",
+        "-h",
+        "-c",
+        &work.display().to_string(),
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sh -c 'stty -icanon; cat'",
+    ]);
+    assert!(split.status.success(), "split-window failed: {split:?}");
+    let target_pane = String::from_utf8_lossy(&split.stdout).trim().to_string();
+
+    // Switch focus back to pane 0 (kuro) so `{last}` is `target_pane`.
+    let select = session.run(&["select-pane", "-t", "{last}"]);
+    assert!(select.status.success(), "select-pane failed: {select:?}");
+
+    // Mark all visible entries (`A`) and send via `Alt+s`.
+    session.send_named("A");
+    session.send_named("M-s");
+    session.wait_for(TIMEOUT, |capture| {
+        capture.contains("Sent 2 path(s) to tmux pane {last}")
+    });
+
+    // Capture the target pane and verify both paths appear quoted & relative,
+    // and no newline/Enter was sent (everything stays on one line).
+    let deadline = Instant::now() + TIMEOUT;
+    let target_capture = loop {
+        let out = session.run(&["capture-pane", "-p", "-t", &target_pane]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.contains("alpha.txt") && text.contains("'my file.txt'") {
+            break text;
+        }
+        if Instant::now() >= deadline {
+            panic!("target pane did not receive paths\n--- target ---\n{text}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let non_empty_lines: Vec<&str> = target_capture
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        non_empty_lines.len(),
+        1,
+        "expected a single line without Enter, got: {non_empty_lines:?}"
+    );
+    assert!(
+        non_empty_lines[0].contains("alpha.txt 'my file.txt'"),
+        "unexpected target line: {:?}",
+        non_empty_lines[0]
+    );
+
+    session.send_named("q");
+    let _ = session.run(&["kill-pane", "-t", &target_pane]);
     session.wait_gone(Duration::from_secs(5));
 }
 

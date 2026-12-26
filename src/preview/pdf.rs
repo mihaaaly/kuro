@@ -105,10 +105,12 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
+    if let Ok(pid) = i32::try_from(pid)
+        && pid > 0
+    {
         // SAFETY: plain kill(2) targeting the child's dedicated process group.
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
         }
     }
 }
@@ -159,7 +161,7 @@ fn run_tool_cancellable(
                     Ok(n) => {
                         let mut buffer = reader_bytes
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let limit = max_stdout.saturating_add(1);
                         let room = limit.saturating_sub(buffer.len());
                         if room > 0 {
@@ -230,7 +232,7 @@ fn run_tool_cancellable(
     }
     let data = bytes
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     if data.len() > max_stdout {
         return Err(format!(
@@ -340,8 +342,7 @@ fn tool_path_arg(path: &Path) -> OsString {
         path.as_os_str().to_os_string()
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
+            .map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
             .into_os_string()
     }
 }
@@ -447,15 +448,15 @@ impl PdfRenderer {
     pub fn clear_caches(&self) {
         self.pages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.counts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.texts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
@@ -473,7 +474,7 @@ impl PdfRenderer {
             let mut cache = self
                 .texts
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(text) = cache.get(&key) {
                 return Some(text.clone());
             }
@@ -486,7 +487,7 @@ impl PdfRenderer {
             let mut cache = self
                 .texts
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.put(key, text.clone());
         }
         extracted
@@ -520,7 +521,7 @@ impl PdfRenderer {
             let mut cache = self
                 .counts
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(count) = cache.get(path) {
                 return *count;
             }
@@ -530,7 +531,7 @@ impl PdfRenderer {
             let mut cache = self
                 .counts
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.put(path.to_path_buf(), count);
         }
         count
@@ -547,7 +548,7 @@ impl PdfRenderer {
             let mut cache = self
                 .pages
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(image) = cache.get(&key) {
                 return Ok(Arc::clone(image));
             }
@@ -577,7 +578,7 @@ impl PdfRenderer {
         let mut cache = self
             .pages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.put(key, Arc::clone(&image));
         Ok(image)
     }
@@ -612,7 +613,7 @@ impl PdfRenderer {
             3 => Arc::new(source.rotate270()),
             _ => unreachable!("rotation is modulo 4"),
         };
-        image_previewer.render_viewer_dynamic(path, rotated, params)
+        image_previewer.render_viewer_dynamic(path, &rotated, params)
     }
 }
 
@@ -656,15 +657,15 @@ fn preview_summary_lines_impl(
     if !path.is_file() {
         return Err("not a regular file".to_string());
     }
-    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
     let mut header = sniff_pdf_header(path);
     let pages = count_pages();
     let page_count = pages.max(1);
-    let max_page = (page_count - 1).min(u32::from(u16::MAX)) as u16;
+    let max_page = u16::try_from(page_count - 1).unwrap_or(u16::MAX);
     let page = page.min(max_page);
     let mut lines = vec![format!("PDF — {} page(s), {}", pages, format_size(size))];
     if let Some(version) = header.take() {
-        lines[0].push_str(&format!(", PDF {version}"));
+        let _ = std::fmt::Write::write_fmt(&mut lines[0], format_args!(", PDF {version}"));
     }
     if tools.pdftotext.is_some()
         && let Some((text_lines, truncated)) = extract(page)

@@ -53,12 +53,13 @@ impl DirectoryWorker {
 
     /// Spawns a directory worker that optionally follows symlink metadata.
     pub fn spawn_with_follow_symlinks(follow_symlinks: bool) -> Self {
-        Self::spawn_with_reader(Arc::new(move |path: &Path, show_hidden: bool| {
+        let reader: Arc<DirReader> = Arc::new(move |path: &Path, show_hidden: bool| {
             default_reader_options(path, show_hidden, follow_symlinks)
-        }))
+        });
+        Self::spawn_with_reader(&reader)
     }
 
-    fn spawn_with_reader(reader: Arc<DirReader>) -> Self {
+    fn spawn_with_reader(reader: &Arc<DirReader>) -> Self {
         let (wake_tx, wake_rx) = bounded::<()>(DIR_WORKER_THREADS);
         let (result_tx, result_rx) = bounded::<DirResult>(DIR_RESULT_CAPACITY);
         let result_tx_keepalive = result_tx.clone();
@@ -68,7 +69,7 @@ impl DirectoryWorker {
 
         let mut handles = Vec::with_capacity(DIR_WORKER_THREADS);
         for index in 0..DIR_WORKER_THREADS {
-            let thread_reader = Arc::clone(&reader);
+            let thread_reader = Arc::clone(reader);
             let thread_wake = wake_rx.clone();
             let thread_slot = Arc::clone(&slot);
             let thread_result = result_tx.clone();
@@ -78,12 +79,12 @@ impl DirectoryWorker {
                 .name(format!("dir-worker-{index}"))
                 .spawn(move || {
                     worker_loop(
-                        thread_reader,
-                        thread_wake,
-                        thread_slot,
-                        thread_result,
-                        thread_generation,
-                        thread_stop,
+                        &thread_reader,
+                        &thread_wake,
+                        &thread_slot,
+                        &thread_result,
+                        &thread_generation,
+                        &thread_stop,
                     );
                 })
                 .expect("failed to spawn directory worker thread");
@@ -109,7 +110,7 @@ impl DirectoryWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(DirRequest {
                 generation,
                 path: path.to_path_buf(),
@@ -137,7 +138,7 @@ impl DirectoryWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         self.wake_tx.take();
@@ -180,12 +181,12 @@ fn default_reader_options(
 }
 
 fn worker_loop(
-    reader: Arc<DirReader>,
-    wake_rx: Receiver<()>,
-    slot: Arc<Mutex<Option<DirRequest>>>,
-    result_tx: Sender<DirResult>,
-    current_generation: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    reader: &Arc<DirReader>,
+    wake_rx: &Receiver<()>,
+    slot: &Arc<Mutex<Option<DirRequest>>>,
+    result_tx: &Sender<DirResult>,
+    current_generation: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -196,7 +197,9 @@ fn worker_loop(
                 return;
             }
             let request = {
-                let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut slot = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
             let Some(request) = request else {
@@ -219,7 +222,7 @@ fn worker_loop(
                 show_hidden: request.show_hidden,
                 listing,
             };
-            if !send_dir_result(&result_tx, message, &stop, &current_generation) {
+            if !send_dir_result(result_tx, message, stop, current_generation) {
                 return;
             }
         }
@@ -280,7 +283,7 @@ mod tests {
     fn stale_in_flight_and_queued_results_are_dropped() {
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
-        let reader = Arc::new(move |path: &Path, _show_hidden: bool| {
+        let reader: Arc<DirReader> = Arc::new(move |path: &Path, _show_hidden: bool| {
             let name = path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -291,7 +294,7 @@ mod tests {
             }
             Ok(listing_with(name))
         });
-        let worker = DirectoryWorker::spawn_with_reader(reader);
+        let worker = DirectoryWorker::spawn_with_reader(&reader);
 
         let stale_gen = worker.request(Path::new("/tmp/kuro-test/gated"), false);
         entered_rx
@@ -331,7 +334,7 @@ mod tests {
     fn newer_request_is_served_while_slow_read_is_stuck() {
         let (entered_tx, entered_rx) = bounded(1);
         let (release_tx, release_rx) = bounded(1);
-        let reader = Arc::new(move |path: &Path, _show_hidden: bool| {
+        let reader: Arc<DirReader> = Arc::new(move |path: &Path, _show_hidden: bool| {
             let name = path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -342,7 +345,7 @@ mod tests {
             }
             Ok(listing_with(name))
         });
-        let worker = DirectoryWorker::spawn_with_reader(reader);
+        let worker = DirectoryWorker::spawn_with_reader(&reader);
 
         worker.request(Path::new("/tmp/kuro-test/slow"), false);
         entered_rx
@@ -362,9 +365,9 @@ mod tests {
 
     #[test]
     fn errors_are_delivered_as_results() {
-        let reader =
+        let reader: Arc<DirReader> =
             Arc::new(|_path: &Path, _show_hidden: bool| Err("permission denied".to_string()));
-        let worker = DirectoryWorker::spawn_with_reader(reader);
+        let worker = DirectoryWorker::spawn_with_reader(&reader);
         let generation = worker.request(Path::new("/tmp/kuro-test"), true);
         let result = worker
             .results()
@@ -379,7 +382,7 @@ mod tests {
     fn rapid_requests_coalesce_to_latest() {
         let calls = Arc::new(AtomicUsize::new(0));
         let reader_calls = Arc::clone(&calls);
-        let reader = Arc::new(move |path: &Path, _show_hidden: bool| {
+        let reader: Arc<DirReader> = Arc::new(move |path: &Path, _show_hidden: bool| {
             reader_calls.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(20));
             let name = path
@@ -388,7 +391,7 @@ mod tests {
                 .unwrap_or("unknown");
             Ok(listing_with(name))
         });
-        let worker = DirectoryWorker::spawn_with_reader(reader);
+        let worker = DirectoryWorker::spawn_with_reader(&reader);
         let mut latest = 0;
         for index in 0..50 {
             latest = worker.request(

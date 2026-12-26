@@ -116,11 +116,12 @@ fn bench_100k_list_render_virtualization() {
                     Rect::new(0, 0, 120, 30),
                     "Current: /tmp/kuro-bench",
                     &entries,
-                    crate::ui::list::ListDecor {
+                    &crate::ui::list::ListDecor {
                         selected: Some(50_000),
                         marks: &marks,
                         filter: None,
                         statuses: &statuses,
+                        dir_sizes: None,
                         empty_text: "(empty)",
                     },
                     crate::ui::theme::Theme::default(),
@@ -210,7 +211,11 @@ fn bench_rapid_key_repeat_preview_cancellation() {
 #[ignore = "performance benchmark; run with --release --ignored --nocapture"]
 fn bench_image_decode_and_resize() {
     let image = image::RgbImage::from_fn(1920, 1080, |x, y| {
-        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        image::Rgb([
+            u8::try_from(x % 256).unwrap(),
+            u8::try_from(y % 256).unwrap(),
+            u8::try_from((x + y) % 256).unwrap(),
+        ])
     });
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image)
@@ -261,12 +266,14 @@ fn tmp_png_path() -> std::path::PathBuf {
 #[test]
 #[ignore = "performance benchmark; run with --release --ignored --nocapture"]
 fn bench_syntax_highlight_cpu() {
+    use std::fmt::Write as _;
     let mut code = String::new();
     let mut index = 0u32;
     while code.len() < crate::preview::text::MAX_PREVIEW_BYTES {
-        code.push_str(&format!(
-            "pub fn handler_{index}(value: u32) -> Result<u32, &'static str> {{\n    let doubled = value.wrapping_mul(2);\n    Ok(doubled + {index})\n}}\n"
-        ));
+        let _ = writeln!(
+            code,
+            "pub fn handler_{index}(value: u32) -> Result<u32, &'static str> {{\n    let doubled = value.wrapping_mul(2);\n    Ok(doubled + {index})\n}}"
+        );
         index += 1;
     }
 

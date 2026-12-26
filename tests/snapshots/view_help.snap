@@ -1,5 +1,5 @@
 
-           ┌Help — keybindings [1-25/61] ↓──────────────────────────────────────────────┐
+           ┌Help — keybindings [1-25/66] ↓──────────────────────────────────────────────┐
            │ j, Down          move selection down                                       │
            │ k, Up            move selection up                                         │
            │ h, Left          go to parent directory                                    │
@@ -9,6 +9,7 @@
            │ Home             first entry                                               │
            │ G                last entry                                                │
            │ .                toggle hidden files                                       │
+           │ z                toggle directory sizes                                    │
            │ a                new file or directory                                     │
            │ r                rename entry                                              │
            │ y                copy to file clipboard                                    │
@@ -21,9 +22,8 @@
            │ u                undo operation                                            │
            │ U                redo operation                                            │
            │ B                batch rename marked entries                               │
+           │ E                bulk rename in $EDITOR                                    │
            │ P                change permissions                                        │
            │ L                create symbolic link                                      │
-           │ T                touch entry                                               │
-           │ Y                copy path to terminal clipboard                           │
            │ j/k scroll · g/G top/bottom · q / Esc / ? close                            │
            └────────────────────────────────────────────────────────────────────────────┘

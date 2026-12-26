@@ -23,8 +23,8 @@ pub enum AppEvent {
 impl AppEvent {
     /// Converts a raw terminal event, filtering out key releases and unrelated
     /// terminal events while keeping key repeats for smooth scrolling.
-    pub fn from_terminal_event(event: Event) -> Option<Self> {
-        match event {
+    pub fn from_terminal_event(event: &Event) -> Option<Self> {
+        match *event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 Some(Self::Input(key))
             }
@@ -64,12 +64,12 @@ impl InputHandle {
             .control
             .paused
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         let _gate = self
             .control
             .gate
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     /// Lets the reader resume polling stdin.
@@ -78,7 +78,7 @@ impl InputHandle {
             .control
             .paused
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         self.control.resume.notify_all();
     }
 
@@ -89,7 +89,7 @@ impl InputHandle {
             .control
             .paused
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         self.control.resume.notify_all();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -126,7 +126,7 @@ pub fn spawn_input_thread() -> io::Result<InputHandle> {
     let thread_stop = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
         .name("input-reader".into())
-        .spawn(move || input_loop(tx, thread_control, thread_stop))?;
+        .spawn(move || input_loop(&tx, &thread_control, &thread_stop))?;
     Ok(InputHandle {
         receiver: rx,
         control,
@@ -135,7 +135,7 @@ pub fn spawn_input_thread() -> io::Result<InputHandle> {
     })
 }
 
-fn input_loop(tx: Sender<AppEvent>, control: Arc<InputControl>, stop: Arc<AtomicBool>) {
+fn input_loop(tx: &Sender<AppEvent>, control: &Arc<InputControl>, stop: &Arc<AtomicBool>) {
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -143,25 +143,25 @@ fn input_loop(tx: Sender<AppEvent>, control: Arc<InputControl>, stop: Arc<Atomic
         let gate = control
             .gate
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if stop.load(Ordering::SeqCst) {
             break;
         }
         let paused = *control
             .paused
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if paused {
             drop(gate);
             let mut paused = control
                 .paused
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while *paused && !stop.load(Ordering::SeqCst) {
                 paused = control
                     .resume
                     .wait(paused)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             continue;
         }
@@ -173,8 +173,8 @@ fn input_loop(tx: Sender<AppEvent>, control: Arc<InputControl>, stop: Arc<Atomic
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Some(event) = AppEvent::from_terminal_event(raw)
-                        && !send_input_event(&tx, event, &stop)
+                    if let Some(event) = AppEvent::from_terminal_event(&raw)
+                        && !send_input_event(tx, event, stop)
                     {
                         break;
                     }
@@ -210,18 +210,18 @@ mod tests {
         let mut press = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         press.kind = KeyEventKind::Press;
         assert!(matches!(
-            AppEvent::from_terminal_event(Event::Key(press)),
+            AppEvent::from_terminal_event(&Event::Key(press)),
             Some(AppEvent::Input(_))
         ));
 
         let mut release = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
-        assert_eq!(AppEvent::from_terminal_event(Event::Key(release)), None);
+        assert_eq!(AppEvent::from_terminal_event(&Event::Key(release)), None);
 
         let mut repeat = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         repeat.kind = KeyEventKind::Repeat;
         assert!(matches!(
-            AppEvent::from_terminal_event(Event::Key(repeat)),
+            AppEvent::from_terminal_event(&Event::Key(repeat)),
             Some(AppEvent::Input(_))
         ));
     }
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn converts_resize_events() {
         assert_eq!(
-            AppEvent::from_terminal_event(Event::Resize(120, 40)),
+            AppEvent::from_terminal_event(&Event::Resize(120, 40)),
             Some(AppEvent::Resize(120, 40))
         );
     }

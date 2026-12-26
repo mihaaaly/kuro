@@ -314,7 +314,7 @@ impl Classifier {
         let mut cache = self
             .cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.get(path).cloned()
     }
 
@@ -323,7 +323,7 @@ impl Classifier {
         let mut cache = self
             .cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.clear();
     }
 }

@@ -164,12 +164,12 @@ impl ContentSearchWorker {
             .name("content-search-worker".into())
             .spawn(move || {
                 worker_loop(
-                    scanner,
-                    wake_rx,
-                    thread_slot,
-                    results_tx,
-                    thread_generation,
-                    thread_stop,
+                    &scanner,
+                    &wake_rx,
+                    &thread_slot,
+                    &results_tx,
+                    &thread_generation,
+                    &thread_stop,
                 );
             })
             .expect("failed to spawn content search worker thread");
@@ -193,7 +193,7 @@ impl ContentSearchWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(ContentSearchRequest {
                 generation,
                 root: root.to_path_buf(),
@@ -213,7 +213,7 @@ impl ContentSearchWorker {
         let mut slot = self
             .slot
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
     }
 
@@ -232,7 +232,7 @@ impl ContentSearchWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         self.wake_tx.take();
@@ -255,12 +255,12 @@ impl Drop for ContentSearchWorker {
 }
 
 fn worker_loop(
-    scanner: Arc<Scanner>,
-    wake_rx: Receiver<()>,
-    slot: Arc<Mutex<Option<ContentSearchRequest>>>,
-    results_tx: Sender<ContentSearchUpdate>,
-    current_generation: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    scanner: &Arc<Scanner>,
+    wake_rx: &Receiver<()>,
+    slot: &Arc<Mutex<Option<ContentSearchRequest>>>,
+    results_tx: &Sender<ContentSearchUpdate>,
+    current_generation: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -271,7 +271,9 @@ fn worker_loop(
                 return;
             }
             let request = {
-                let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut slot = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
             let Some(request) = request else {
@@ -280,12 +282,12 @@ fn worker_loop(
             if request.generation != current_generation.load(Ordering::SeqCst) {
                 continue;
             }
-            let result = scanner(&request, &current_generation, &stop, &results_tx);
+            let result = scanner(&request, current_generation, stop, results_tx);
             if let Err(error) = result
                 && request.generation == current_generation.load(Ordering::SeqCst)
             {
                 let _ = send_content_update(
-                    &results_tx,
+                    results_tx,
                     ContentSearchUpdate {
                         generation: request.generation,
                         hits: Vec::new(),
@@ -295,8 +297,8 @@ fn worker_loop(
                         truncated: false,
                         error: Some(error),
                     },
-                    &current_generation,
-                    &stop,
+                    current_generation,
+                    stop,
                 );
             }
         }
@@ -490,6 +492,40 @@ fn scan_builtin(
     Ok(())
 }
 
+/// Parsed fields from one ripgrep `--vimgrep --null` output line
+/// (`<path>\0<line>:<col>:<text>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHit {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+}
+
+/// Parses one ripgrep `--vimgrep --null` record (`<path>\0<line>:<col>:<text>`,
+/// with optional trailing `\r`/`\n`).
+pub fn parse_rg_line(record: &[u8]) -> Option<RawHit> {
+    let trimmed = record.strip_suffix(b"\n").unwrap_or(record);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    let nul = trimmed.iter().position(|&b| b == 0)?;
+    if nul == 0 {
+        return None;
+    }
+    let path_bytes = &trimmed[..nul];
+    let rest_bytes = &trimmed[nul + 1..];
+    let rest = String::from_utf8_lossy(rest_bytes);
+    let mut parts = rest.splitn(3, ':');
+    let line = parts.next()?.parse::<usize>().ok()?;
+    let column = parts.next()?.parse::<usize>().ok()?;
+    let text = parts.next()?.to_string();
+    Some(RawHit {
+        path: PathBuf::from(OsString::from_vec(path_bytes.to_vec())),
+        line,
+        column,
+        text,
+    })
+}
+
 fn scan_ripgrep(
     request: &ContentSearchRequest,
     current_generation: &AtomicU64,
@@ -578,7 +614,6 @@ fn scan_ripgrep(
         if path_buffer.last() != Some(&0) {
             continue;
         }
-        path_buffer.pop();
 
         rest_buffer.clear();
         let rest_read = reader
@@ -587,23 +622,14 @@ fn scan_ripgrep(
         if rest_read == 0 && rest_buffer.is_empty() {
             break;
         }
-        while rest_buffer
-            .last()
-            .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
-        {
-            rest_buffer.pop();
-        }
-        let relative = OsString::from_vec(path_buffer.clone());
-        let path = lexical_normalize(&request.root.join(PathBuf::from(relative)));
-        let rest = String::from_utf8_lossy(&rest_buffer);
-        let mut parts = rest.splitn(3, ':');
-        let Some(line_number) = parts.next().and_then(|value| value.parse::<usize>().ok()) else {
+        path_buffer.extend_from_slice(&rest_buffer);
+        let Some(raw) = parse_rg_line(&path_buffer) else {
             continue;
         };
-        let Some(column) = parts.next().and_then(|value| value.parse::<usize>().ok()) else {
-            continue;
-        };
-        let matched_text = parts.next().unwrap_or_default().to_string();
+        let path = lexical_normalize(&request.root.join(raw.path));
+        let line_number = raw.line;
+        let column = raw.column;
+        let matched_text = raw.text;
 
         if seen_files.insert(path.clone()) {
             if scanned_files >= options.max_files {
@@ -613,7 +639,7 @@ fn scan_ripgrep(
                 break;
             }
             scanned_files += 1;
-            scanned_bytes += fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            scanned_bytes += fs::metadata(&path).map_or(0, |meta| meta.len());
         }
         if total_hits >= options.max_hits {
             truncated = true;
@@ -632,8 +658,7 @@ fn scan_ripgrep(
         }
         let lines = context_cache
             .as_ref()
-            .map(|(_, lines)| lines.as_slice())
-            .unwrap_or(&[]);
+            .map_or(&[][..], |(_, lines)| lines.as_slice());
         let line_index = line_number.saturating_sub(1);
         let (text, before, after) = if let Some(line) = lines.get(line_index) {
             let (before, after) = surrounding_owned(lines, line_index);

@@ -1,7 +1,8 @@
 [package]
 name = "kuro"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.91"
 description = "Fast terminal-native file manager with asynchronous previews"
 license = "MIT"
 readme = "README.md"
@@ -42,3 +43,13 @@ vt100 = "0.18.1"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[lints.clippy]
+redundant_closure_for_method_calls = "warn"
+needless_pass_by_value = "warn"
+map_unwrap_or = "warn"
+unnested_or_patterns = "warn"
+format_push_string = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"

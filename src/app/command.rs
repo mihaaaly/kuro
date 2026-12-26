@@ -64,6 +64,34 @@ pub const COMMAND_TABLE: &[CommandInfo] = &[
         usage: "trash list",
     },
     CommandInfo {
+        name: "rename-editor",
+        usage: "rename-editor",
+    },
+    CommandInfo {
+        name: "bookmark",
+        usage: "bookmark <char> [path]",
+    },
+    CommandInfo {
+        name: "bookmarks",
+        usage: "bookmarks",
+    },
+    CommandInfo {
+        name: "jump",
+        usage: "jump <char>",
+    },
+    CommandInfo {
+        name: "z",
+        usage: "z <query...>",
+    },
+    CommandInfo {
+        name: "zi",
+        usage: "zi [query]",
+    },
+    CommandInfo {
+        name: "send",
+        usage: "send [target]",
+    },
+    CommandInfo {
         name: "shell",
         usage: "shell <cmd>",
     },
@@ -98,6 +126,13 @@ pub enum Command {
     Select { path: String },
     Root,
     TrashList,
+    RenameEditor,
+    Bookmark { key: char, path: Option<String> },
+    Bookmarks,
+    Jump { key: char },
+    FrecencyJump { query: String },
+    FrecencyInteractive { query: String },
+    SendToPane { target: Option<String> },
     Shell { command: String },
     Quit,
 }
@@ -176,6 +211,63 @@ pub fn parse(line: &str) -> Result<Command, String> {
                 "Unknown trash subcommand '{other}' (expected: list)"
             )),
         },
+        "rename-editor" => {
+            if !rest.is_empty() {
+                return Err("Usage: :rename-editor".to_string());
+            }
+            Ok(Command::RenameEditor)
+        }
+        "bookmark" => {
+            let (raw_key, path_rest) = match rest.find(char::is_whitespace) {
+                Some(index) => (&rest[..index], rest[index..].trim()),
+                None => (rest, ""),
+            };
+            let mut chars = raw_key.chars();
+            let (Some(key), None) = (chars.next(), chars.next()) else {
+                return Err("Usage: :bookmark <char> [path]".to_string());
+            };
+            if !crate::bookmarks::is_valid_key(key) {
+                return Err(format!(
+                    "Invalid bookmark key '{key}' (expected a-z or 0-9)"
+                ));
+            }
+            Ok(Command::Bookmark {
+                key,
+                path: (!path_rest.is_empty()).then(|| path_rest.to_string()),
+            })
+        }
+        "bookmarks" => {
+            if !rest.is_empty() {
+                return Err("Usage: :bookmarks".to_string());
+            }
+            Ok(Command::Bookmarks)
+        }
+        "jump" => {
+            let mut chars = rest.chars();
+            let (Some(key), None) = (chars.next(), chars.next()) else {
+                return Err("Usage: :jump <char>".to_string());
+            };
+            if key != '\'' && !crate::bookmarks::is_valid_key(key) {
+                return Err(format!(
+                    "Invalid bookmark key '{key}' (expected a-z, 0-9, or ')"
+                ));
+            }
+            Ok(Command::Jump { key })
+        }
+        "z" => {
+            if rest.is_empty() {
+                return Err("Usage: :z <query...>".to_string());
+            }
+            Ok(Command::FrecencyJump {
+                query: rest.to_string(),
+            })
+        }
+        "zi" => Ok(Command::FrecencyInteractive {
+            query: rest.to_string(),
+        }),
+        "send" => Ok(Command::SendToPane {
+            target: (!rest.is_empty()).then(|| rest.to_string()),
+        }),
         "shell" => {
             if rest.is_empty() {
                 return Err("Usage: :shell <cmd>".to_string());
@@ -272,8 +364,7 @@ pub fn complete(line: &str, cwd: &Path) -> Vec<String> {
     let token_start = line
         .char_indices()
         .rfind(|(_, ch)| ch.is_whitespace())
-        .map(|(index, ch)| index + ch.len_utf8())
-        .unwrap_or(0);
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
     let prefix = &line[..token_start];
     let token = &line[token_start..];
 

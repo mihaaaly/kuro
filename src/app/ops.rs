@@ -8,12 +8,14 @@ use crate::fs::FileEntry;
 use crate::fs::content_search::{ContentSearchOptions, SearchEngine};
 use crate::fs::op_worker::{JournalOp, OpEvent, OpKind, OpResult};
 use crate::fs::ops::OpProgress;
-use crate::fs::rename::plan_batch_rename;
+use crate::fs::rename::{plan_batch_rename, plan_editor_rename};
 use crate::ui::modal::{InputPurpose, ModalState, SymlinkFocus};
 use crate::viewer::{ContentSearchPanelState, SearchPanelState, TrashViewState, View};
 
 use super::command::{self, Command};
-use super::{Action, ActiveOperation, AppState, Clipboard, PendingIntent, PendingOp};
+use super::{
+    Action, ActiveOperation, AppState, BulkRenameEditorRequest, Clipboard, PendingIntent, PendingOp,
+};
 
 impl AppState {
     pub(super) fn start_operation(&mut self, kind: OpKind, intent: PendingIntent) -> bool {
@@ -90,8 +92,7 @@ impl AppState {
                 }
                 let intent = pending
                     .filter(|pending| pending.id == op_id)
-                    .map(|pending| pending.intent)
-                    .unwrap_or(PendingIntent::Normal);
+                    .map_or(PendingIntent::Normal, |pending| pending.intent);
                 self.finish_operation(intent, result);
                 true
             }
@@ -204,10 +205,10 @@ impl AppState {
             return;
         }
         let label = if paths.len() == 1 {
-            paths[0]
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| paths[0].display().to_string())
+            paths[0].file_name().map_or_else(
+                || paths[0].display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
         } else {
             format!("{} items", paths.len())
         };
@@ -322,6 +323,130 @@ impl AppState {
             renames,
             sources,
             existing,
+            editor_mode: false,
+        });
+    }
+
+    pub(super) fn start_bulk_rename_editor(&mut self) -> Action {
+        if self.editor.is_none() {
+            self.tab_mut().status_error =
+                Some("bulk rename requires $EDITOR or config editor".to_string());
+            self.status_message = None;
+            return Action::Continue;
+        }
+        let tab = self.tab();
+        let candidates: Vec<(PathBuf, String)> = if tab.marks.is_empty() {
+            tab.entries
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.name.clone()))
+                .collect()
+        } else {
+            tab.all_entries
+                .iter()
+                .filter(|entry| tab.marks.contains(&entry.path))
+                .map(|entry| (entry.path.clone(), entry.name.clone()))
+                .collect()
+        };
+        let mut sources = Vec::with_capacity(candidates.len());
+        let mut excluded_newlines = 0usize;
+        for (path, name) in candidates {
+            if name.contains('\n') || name.contains('\r') {
+                excluded_newlines += 1;
+            } else {
+                sources.push((path, name));
+            }
+        }
+        if sources.is_empty() {
+            self.tab_mut().status_error = Some(if excluded_newlines > 0 {
+                format!(
+                    "Excluded {excluded_newlines} entry name(s) containing newlines; nothing left to rename"
+                )
+            } else {
+                "No entries to rename".to_string()
+            });
+            self.status_message = None;
+            return Action::Continue;
+        }
+        let existing: HashSet<String> = tab
+            .all_entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        self.tab_mut().status_error = None;
+        self.status_message = None;
+        Action::BulkRenameEditor(BulkRenameEditorRequest {
+            sources,
+            existing,
+            excluded_newlines,
+        })
+    }
+
+    /// Validates the edited rename list returned by `$EDITOR` and opens the
+    /// batch-rename confirmation modal (or reports a status error/message).
+    pub fn finish_bulk_rename_editor(&mut self, request: &BulkRenameEditorRequest, edited: &str) {
+        let names: Vec<String> = request
+            .sources
+            .iter()
+            .map(|(_, name)| name.clone())
+            .collect();
+        let plan = plan_editor_rename(&names, &request.existing, edited);
+        if let Some(error) = plan.error {
+            self.tab_mut().status_error = Some(error);
+            self.status_message = None;
+            return;
+        }
+        if plan.renames.is_empty() {
+            self.tab_mut().status_error = None;
+            self.status_message = Some(if request.excluded_newlines > 0 {
+                format!(
+                    "No names changed ({} entry name(s) containing newlines excluded)",
+                    request.excluded_newlines
+                )
+            } else {
+                "No names changed".to_string()
+            });
+            return;
+        }
+        let renames: Vec<(PathBuf, PathBuf)> = plan
+            .renames
+            .iter()
+            .filter_map(|(old, new)| {
+                let source = request
+                    .sources
+                    .iter()
+                    .find(|(_, name)| name == old)
+                    .map(|(path, _)| path.clone())?;
+                let parent = source
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                Some((source, parent.join(new)))
+            })
+            .collect();
+        let mut preview: Vec<String> = plan
+            .renames
+            .iter()
+            .take(12)
+            .map(|(old, new)| format!("{old} -> {new}"))
+            .collect();
+        if plan.renames.len() > 12 {
+            preview.push(format!("… +{} more", plan.renames.len() - 12));
+        }
+        self.tab_mut().status_error = None;
+        if request.excluded_newlines > 0 {
+            self.status_message = Some(format!(
+                "Excluded {} entry name(s) containing newlines",
+                request.excluded_newlines
+            ));
+        }
+        self.modal = Some(ModalState::BatchRename {
+            expression: String::new(),
+            preview,
+            error: None,
+            renames,
+            sources: request.sources.clone(),
+            existing: request.existing.clone(),
+            editor_mode: true,
         });
     }
 
@@ -359,6 +484,29 @@ impl AppState {
         self.copy_selection_text(true)
     }
 
+    pub(super) fn send_paths_to_tmux_pane(&mut self, target_override: Option<&str>) {
+        let paths = self.marked_or_selected_paths();
+        let target = target_override
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(self.config.tmux.target.as_str())
+            .to_string();
+        let style = self.config.tmux.path_style().unwrap_or_default();
+        match crate::tmux::send_paths_to_pane(&paths, &target, style) {
+            Ok(_) => {
+                self.tab_mut().status_error = None;
+                self.status_message = Some(format!(
+                    "Sent {} path(s) to tmux pane {target}",
+                    paths.len()
+                ));
+            }
+            Err(err) => {
+                self.tab_mut().status_error = Some(err);
+                self.status_message = None;
+            }
+        }
+    }
+
     pub(super) fn copy_names_action(&mut self) -> Action {
         self.copy_selection_text(false)
     }
@@ -379,9 +527,10 @@ impl AppState {
                 if full_path {
                     path.to_string_lossy().into_owned()
                 } else {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                    path.file_name().map_or_else(
+                        || path.to_string_lossy().into_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    )
                 }
             })
             .collect::<Vec<_>>()
@@ -469,8 +618,7 @@ impl AppState {
                 }
                 let dest = target
                     .parent()
-                    .map(|parent| parent.join(value))
-                    .unwrap_or_else(|| self.tab().cwd.join(value));
+                    .map_or_else(|| self.tab().cwd.join(value), |parent| parent.join(value));
                 self.start_operation(
                     OpKind::Rename {
                         from: target,
@@ -540,7 +688,7 @@ impl AppState {
                     return Action::Continue;
                 };
                 let target = self.resolve_command_path(&path);
-                self.load_dir(target, None);
+                self.load_dir(&target, None);
             }
             Command::TabNew { path } => self.new_tab_at(path),
             Command::Mkdir { name } => {
@@ -595,6 +743,19 @@ impl AppState {
             }
             Command::Root => self.jump_to_project_root(),
             Command::TrashList => self.open_trash_view(),
+            Command::RenameEditor => return self.start_bulk_rename_editor(),
+            Command::Bookmark { key, path } => {
+                let target = match path {
+                    Some(raw) => self.resolve_command_path(&raw),
+                    None => self.tab().cwd.clone(),
+                };
+                self.set_bookmark(key, &target);
+            }
+            Command::Bookmarks => self.open_bookmarks_view(),
+            Command::Jump { key } => self.jump_to_bookmark(key),
+            Command::FrecencyJump { query } => self.frecency_jump(&query),
+            Command::FrecencyInteractive { query } => self.open_frecency_view(query),
+            Command::SendToPane { target } => self.send_paths_to_tmux_pane(target.as_deref()),
             Command::Shell { command } => {
                 return Action::RunCommand(CommandSpec::Shell(command));
             }
@@ -604,28 +765,26 @@ impl AppState {
     }
 
     pub(super) fn open_trash_view(&mut self) {
-        let root = match self
-            .trash_root
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(crate::fs::trash::default_trash_root)
-        {
-            Ok(root) => root,
+        let (primary_root, roots) = match self.trash_roots_for_view() {
+            Ok(pair) => pair,
             Err(err) => {
                 self.tab_mut().status_error = Some(err.to_string());
                 self.status_message = None;
                 return;
             }
         };
-        match crate::fs::trash::list_trash(&root) {
+        let root_count = roots.len();
+        match crate::fs::trash::list_trash_all(&roots) {
             Ok(entries) => {
                 self.tab_mut().status_error = None;
                 let count = entries.len();
-                self.push_view(View::Trash(TrashViewState::new(root, entries)));
+                let mut state = TrashViewState::new(primary_root, entries);
+                state.root_count = root_count;
+                self.push_view(View::Trash(state));
                 self.status_message = Some(format!("Trash: {count} item(s)"));
             }
             Err(err) => {
-                self.tab_mut().status_error = Some(format!("{}: {err}", root.display()));
+                self.tab_mut().status_error = Some(format!("{}: {err}", primary_root.display()));
                 self.status_message = None;
             }
         }
@@ -635,12 +794,22 @@ impl AppState {
         let Some(View::Trash(state)) = self.views.last() else {
             return;
         };
-        let root = state.root.clone();
         let selected = state.selected;
-        match crate::fs::trash::list_trash(&root) {
+        let roots = match self.trash_roots_for_view() {
+            Ok((_, roots)) => roots,
+            Err(err) => {
+                if let Some(View::Trash(state)) = self.views.last_mut() {
+                    state.error = Some(err.to_string());
+                }
+                return;
+            }
+        };
+        let root_count = roots.len();
+        match crate::fs::trash::list_trash_all(&roots) {
             Ok(entries) => {
                 if let Some(View::Trash(state)) = self.views.last_mut() {
                     state.entries = entries;
+                    state.root_count = root_count;
                     state.selected = selected;
                     state.error = None;
                     state.clamp_selection();
@@ -654,6 +823,22 @@ impl AppState {
         }
     }
 
+    fn trash_roots_for_view(
+        &self,
+    ) -> std::io::Result<(PathBuf, Vec<crate::fs::trash::ResolvedTrashRoot>)> {
+        if let Some(root) = &self.trash_root {
+            let resolved = crate::fs::trash::ResolvedTrashRoot {
+                root: root.clone(),
+                topdir: crate::fs::trash::infer_topdir_for_trash_root(root),
+            };
+            Ok((root.clone(), vec![resolved]))
+        } else {
+            let home = crate::fs::trash::default_trash_root()?;
+            let roots = crate::fs::trash::discover_trash_roots(&home);
+            Ok((home, roots))
+        }
+    }
+
     pub(super) fn jump_to_project_root(&mut self) {
         let cwd = self.tab().cwd.clone();
         match crate::fs::git::project_root(&cwd) {
@@ -663,7 +848,7 @@ impl AppState {
                     self.status_message =
                         Some(format!("Already at project root: {}", root.display()));
                 } else {
-                    self.load_dir(root, None);
+                    self.load_dir(&root, None);
                 }
             }
             None => {
@@ -703,13 +888,13 @@ impl AppState {
         let target = self.resolve_command_path(raw);
         match std::fs::metadata(&target) {
             Ok(meta) if meta.is_dir() => {
-                self.load_dir(target, None);
+                self.load_dir(&target, None);
                 Action::Continue
             }
             Ok(_) => match crate::fs::entry_for_path(&target) {
                 Ok(entry) if entry.is_dir => {
                     let path = entry.path;
-                    self.load_dir(path, None);
+                    self.load_dir(&path, None);
                     Action::Continue
                 }
                 Ok(entry) => self.enter_file(&entry),
@@ -786,6 +971,7 @@ impl AppState {
             OpKind::Trash {
                 paths: paths.to_vec(),
                 trash_root: self.trash_root.clone(),
+                cross_device_trash: self.config.delete.cross_device_trash().unwrap_or_default(),
             }
         };
         self.start_operation(kind, PendingIntent::Normal);

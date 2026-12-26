@@ -208,14 +208,14 @@ impl PreviewWorker {
             .name("preview-worker".into())
             .spawn(move || {
                 worker_loop(
-                    registry,
-                    wake_rx,
-                    thread_slot,
-                    thread_prefetch,
-                    result_tx,
-                    worker_generation,
-                    worker_epoch,
-                    thread_stop,
+                    &registry,
+                    &wake_rx,
+                    &thread_slot,
+                    &thread_prefetch,
+                    &result_tx,
+                    &worker_generation,
+                    &worker_epoch,
+                    &thread_stop,
                     preview_cache_entries,
                     pdf_page_cache_pages,
                     text_max_bytes,
@@ -285,7 +285,7 @@ impl PreviewWorker {
             let mut slot = self
                 .prefetch_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(PrefetchBatch {
                 generation,
                 image_size,
@@ -350,7 +350,7 @@ impl PreviewWorker {
             let mut slot = self
                 .request_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(request);
         }
         if let Some(wake_tx) = &self.wake_tx {
@@ -365,14 +365,14 @@ impl PreviewWorker {
             let mut slot = self
                 .request_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         {
             let mut slot = self
                 .prefetch_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         generation
@@ -399,14 +399,14 @@ impl PreviewWorker {
             let mut slot = self
                 .request_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         {
             let mut slot = self
                 .prefetch_slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         self.wake_tx.take();
@@ -432,14 +432,14 @@ impl Drop for PreviewWorker {
 
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    registry: PreviewRegistry,
-    wake_rx: Receiver<()>,
-    request_slot: Arc<Mutex<Option<WorkerRequest>>>,
-    prefetch_slot: Arc<Mutex<Option<PrefetchBatch>>>,
-    result_tx: Sender<WorkerResult>,
-    current_generation: Arc<AtomicU64>,
-    cache_epoch: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    registry: &PreviewRegistry,
+    wake_rx: &Receiver<()>,
+    request_slot: &Arc<Mutex<Option<WorkerRequest>>>,
+    prefetch_slot: &Arc<Mutex<Option<PrefetchBatch>>>,
+    result_tx: &Sender<WorkerResult>,
+    current_generation: &Arc<AtomicU64>,
+    cache_epoch: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
     preview_cache_entries: usize,
     pdf_page_cache_pages: usize,
     text_max_bytes: usize,
@@ -460,14 +460,14 @@ fn worker_loop(
             let request = {
                 let mut slot = request_slot
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
             let Some(request) = request else {
                 let prefetch = {
                     let mut slot = prefetch_slot
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match slot.as_mut() {
                         Some(batch) if !batch.entries.is_empty() => {
                             let entry = batch.entries.remove(0);
@@ -597,7 +597,7 @@ fn worker_loop(
                         kind,
                         mime,
                     });
-                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                    if !send_worker_result(result_tx, result, stop, current_generation) {
                         return;
                     }
                 }
@@ -615,7 +615,7 @@ fn worker_loop(
                         path,
                         result,
                     }));
-                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                    if !send_worker_result(result_tx, result, stop, current_generation) {
                         return;
                     }
                 }
@@ -636,7 +636,7 @@ fn worker_loop(
                         offset,
                         result,
                     }));
-                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                    if !send_worker_result(result_tx, result, stop, current_generation) {
                         return;
                     }
                 }
@@ -660,7 +660,7 @@ fn worker_loop(
                         path,
                         result,
                     }));
-                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                    if !send_worker_result(result_tx, result, stop, current_generation) {
                         return;
                     }
                 }
@@ -697,7 +697,7 @@ fn worker_loop(
                         page_count,
                         result,
                     }));
-                    if !send_worker_result(&result_tx, result, &stop, &current_generation) {
+                    if !send_worker_result(result_tx, result, stop, current_generation) {
                         return;
                     }
                 }
@@ -764,9 +764,10 @@ fn render_pdf_page(
 }
 
 fn pdf_fallback_lines(path: &Path, page: u16, page_count: u32, note: &str) -> Vec<String> {
-    let size = std::fs::metadata(path)
-        .map(|meta| crate::fs::format_size(meta.len()))
-        .unwrap_or_else(|_| "?".to_string());
+    let size = std::fs::metadata(path).map_or_else(
+        |_| "?".to_string(),
+        |meta| crate::fs::format_size(meta.len()),
+    );
     vec![
         format!("PDF: {}", path.display()),
         format!("Size: {size}"),

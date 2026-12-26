@@ -25,14 +25,14 @@ impl OpProgress {
             .checked_mul(100)
             .and_then(|value| value.checked_div(self.bytes_total))
         {
-            percent as u8
+            u8::try_from(percent).unwrap_or(100)
         } else if let Some(percent) = self
             .entries_done
             .min(self.entries_total)
             .checked_mul(100)
             .and_then(|value| value.checked_div(self.entries_total))
         {
-            percent as u8
+            u8::try_from(percent).unwrap_or(100)
         } else {
             0
         }
@@ -228,7 +228,7 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EEXIST) => return Err(already_exists(to)),
-            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {}
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => {}
             _ => return Err(err),
         }
     }
@@ -369,11 +369,7 @@ fn copy_file_atomic(
         let _ = fs::set_permissions(&temp_path, metadata.permissions());
         preserve_times(&temp_path, metadata);
         check_cancel(cancel)?;
-        if exists(to)
-            && fs::symlink_metadata(to)
-                .map(|meta| meta.file_type().is_dir())
-                .unwrap_or(false)
-        {
+        if exists(to) && fs::symlink_metadata(to).is_ok_and(|meta| meta.file_type().is_dir()) {
             remove_existing_dest(to)?;
         }
         fs::rename(&temp_path, to)?;
@@ -391,8 +387,7 @@ fn create_temp_destination(to: &Path) -> io::Result<(PathBuf, fs::File)> {
     let parent = to.parent().unwrap_or_else(|| Path::new("."));
     let base = to
         .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_else(|| "kuro".into());
+        .map_or_else(|| "kuro".into(), std::ffi::OsStr::to_os_string);
     for _ in 0..1024 {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
         let mut name = base.clone();
@@ -577,10 +572,10 @@ pub fn touch(path: &Path) -> io::Result<()> {
 /// Finds a non-colliding sibling destination name (`name_1.ext`).
 pub fn unique_destination(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "entry".to_string());
+    let name = path.file_name().map_or_else(
+        || "entry".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let (stem, extension) = if let Some((stem, ext)) = name.rsplit_once('.')
         && !stem.is_empty()
     {
@@ -788,7 +783,7 @@ mod tests {
         assert!(!dest3.exists());
         let leftovers: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
-            .filter_map(|entry| entry.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().contains(".kuro-tmp-"))
             .collect();
         assert!(leftovers.is_empty());
@@ -1086,7 +1081,7 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
         let leftovers: Vec<_> = fs::read_dir(tmp.path())
             .unwrap()
-            .filter_map(|entry| entry.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().contains(".kuro-tmp-"))
             .collect();
         assert!(leftovers.is_empty());

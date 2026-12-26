@@ -294,6 +294,7 @@ fn snapshot_modal_batch_rename() {
         ],
         sources: Vec::new(),
         existing: Default::default(),
+        editor_mode: false,
     });
     let screen = render_screen(&mut app, 80, 24);
     assert_snapshot("modal_batch_rename", &screen);

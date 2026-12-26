@@ -47,16 +47,20 @@ the essentials built in and fast by default.
 - **Built-in viewers** — fullscreen image viewer, read-only pager, seeked hex viewer,
   archive browser with safe extraction, and PDF viewer via poppler.
 - **Complete file management** — copy, move, rename, duplicate, touch, trash/permanent
-  delete, batch rename, chmod, symlinks, conflict prompts, progress with cancel,
-  undo/redo, trash view with conflict-aware restore, and optional persisted undo journal.
-- **Navigation tools** — tabs, history, opt-in session restore (`--restore`), incremental
-  filtering, recursive filename search, built-in content search (plain text or `re:`
-  regex, optional `ripgrep` engine), marks and batch operations, sortable lists, command
-  mode (`:cd`, `:tabnew`, `:sort`, `:filter`, `:theme`, `:trash list`, `:shell`), and
-  optional mouse support.
-- **Repository awareness** — optional git status badges (`M`/`A`/`?`/`!`), project-root
-  jumps (`:root` / `Alt+r`), compact diff previews for modified files, and `{paths}` /
-  `{paths0}` placeholders for handing marked files to agent commands.
+  delete, batch rename and `$EDITOR` bulk rename (`E` / `:rename-editor`), chmod, symlinks,
+  conflict prompts, progress with cancel, undo/redo, trash view with conflict-aware restore,
+  and optional persisted undo journal.
+- **Navigation tools** — tabs, history, directory bookmarks (`m` / `'` / `:bookmarks`),
+  opt-in directory frecency (`:z` / `:zi`), opt-in session restore (`--restore`),
+  incremental filtering, recursive filename search, built-in content search (plain text
+  or `re:` regex, optional `ripgrep` engine), marks and batch operations, sortable lists,
+  recursive directory sizes (`z`), command mode (`:cd`, `:tabnew`, `:sort`, `:filter`,
+  `:theme`, `:trash list`, `:shell`), and optional mouse support.
+- **Repository & agent workflow** — optional git status badges (`M`/`A`/`?`/`!`),
+  project-root jumps (`:root` / `Alt+r`), compact diff previews for modified files,
+  `{paths}` / `{paths0}` placeholders for handing marked files to commands, and
+  non-suspending tmux pane hand-off (`Alt+s` / `:send [target]`) to paste shell-quoted
+  paths directly into a neighbouring coding-agent pane without sending `Enter`.
 - **Fast, polished previews** — 256-line syntax-highlighting window with a bounded LRU
   cache, low-priority neighbor prefetch with stale-generation cancellation, PDF
   preview-pane page stepping, and cached bounded `pdftotext` fallback output.
@@ -87,7 +91,7 @@ with `cargo`. Pass `--dir <DIR>` or `--version <TAG>` after `sh -s --`, for exam
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mihaaaly/kuro/refs/heads/main/scripts/install.sh \
-  | sh -s -- --dir ~/.local/bin --version v0.2.0
+  | sh -s -- --dir ~/.local/bin --version v0.3.0
 ```
 
 ### Build from source

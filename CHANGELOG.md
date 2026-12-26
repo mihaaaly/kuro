@@ -4,6 +4,41 @@ All notable changes to `kuro` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 semantic versioning.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- `$EDITOR` bulk rename (`E` / `:rename-editor`): edit marked or visible entry names
+  in a `0600` temporary file with strict validation, collision checks, and two-phase
+  atomic rename with rollback.
+- Recursive apparent directory sizes (`z` / `[layout] dir_sizes`): asynchronous,
+  same-device, hardlink-deduplicated, generation-cancelled size calculation with
+  entry-count and wall-clock bounds.
+- Cross-device per-mount freedesktop trash on Linux (`$topdir/.Trash/$uid` and
+  `$topdir/.Trash-$uid`) with symlink/ownership/sticky-bit validation,
+  `[delete] cross_device_trash` (`home` or `refuse`), and unified multi-root listing
+  and restore in `:trash list`.
+- Persistent directory bookmarks (`m` to set `a-z`/`0-9`, `'` to jump or return to
+  previous directory, `:bookmark`, `:bookmarks`, `:jump`) stored atomically in
+  `$XDG_STATE_HOME/kuro/bookmarks.toml`.
+- Opt-in directory frecency (`[history] frecency`, `:z <query...>`, `:zi [query]`)
+  with zoxide-style aging, token matching, and `$XDG_STATE_HOME/kuro/frecency.toml`
+  persistence.
+- Non-suspending tmux pane hand-off (`Alt+s` / `:send [target]`, `[tmux] target` and
+  `path_style`) to paste shell-quoted paths directly into a neighbouring pane without
+  sending `Enter`.
+- Release `SHA256SUMS` generation in `.github/workflows/release.yml` and automatic
+  checksum verification in `scripts/install.sh`.
+- CI hardening: MSRV (`rust-version = "1.91"`), `cargo-deny` (`deny.toml`) with
+  weekly RustSec advisory schedule, and expanded Clippy lints in `Cargo.toml`.
+
+### Changed
+
+- Split large monolithic modules (`src/app/views.rs`, `src/config.rs`,
+  `src/fs/op_worker.rs`, `src/viewer.rs`) into focused submodules for maintainability.
+- Expanded property tests, snapshot tests, and tmux integration tests covering the
+  new workflows.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

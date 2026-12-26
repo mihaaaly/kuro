@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use lru::LruCache;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -11,6 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::fs::FileEntry;
+use crate::fs::dir_size::{DirSizeValue, format_compact_size};
 use crate::fs::git::GitStatus;
 use crate::ui::theme::Theme;
 
@@ -20,6 +22,7 @@ pub struct ListDecor<'a> {
     pub marks: &'a HashSet<PathBuf>,
     pub filter: Option<&'a str>,
     pub statuses: &'a HashMap<PathBuf, GitStatus>,
+    pub dir_sizes: Option<&'a LruCache<(PathBuf, i64), DirSizeValue>>,
     pub empty_text: &'a str,
 }
 
@@ -103,7 +106,7 @@ pub fn render(
     area: Rect,
     title: &str,
     entries: &[FileEntry],
-    decor: ListDecor,
+    decor: &ListDecor,
     theme: Theme,
 ) {
     let selected = decor.selected;
@@ -177,8 +180,15 @@ pub fn render(
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ));
             }
-            let name_width = text_width.saturating_sub(1 + if show_badges { 2 } else { 0 });
+            let size_col_width = if decor.dir_sizes.is_some() && text_width > 12 {
+                8
+            } else {
+                0
+            };
+            let name_width =
+                text_width.saturating_sub(1 + if show_badges { 2 } else { 0 } + size_col_width);
             let name = truncate_with_ellipsis(&entry.name, name_width);
+            let rendered_name_len = name.chars().count() + usize::from(entry.is_dir);
             spans.extend(highlight_name(
                 &name,
                 decor.filter,
@@ -187,6 +197,24 @@ pub fn render(
             ));
             if entry.is_dir {
                 spans.push(Span::styled("/".to_string(), base_style));
+            }
+            if let Some(cache) = decor.dir_sizes
+                && size_col_width > 0
+            {
+                let size_text = if entry.is_dir {
+                    match cache.peek(&(entry.path.clone(), entry.mtime)) {
+                        Some(value) => format_compact_size(value.bytes, value.partial),
+                        None => "…".to_string(),
+                    }
+                } else {
+                    format_compact_size(entry.size, false)
+                };
+                let pad = name_width.saturating_sub(rendered_name_len) + 1;
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::styled(
+                    format!("{size_text:>7}"),
+                    Style::default().fg(theme.muted),
+                ));
             }
             ListItem::new(Line::from(spans))
         })

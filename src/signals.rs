@@ -54,7 +54,7 @@ impl SignalHandle {
                     }
                     let mut pending = thread_pending
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match signal {
                         SIGINT | SIGTERM => pending.terminate = true,
                         SIGWINCH => pending.winch = true,
@@ -92,7 +92,7 @@ impl SignalHandle {
         let mut pending = self
             .pending
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *pending)
     }
 

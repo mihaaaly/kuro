@@ -79,6 +79,7 @@ pub enum ModalState {
         renames: Vec<(PathBuf, PathBuf)>,
         sources: Vec<(PathBuf, String)>,
         existing: HashSet<String>,
+        editor_mode: bool,
     },
 }
 
@@ -371,18 +372,23 @@ pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme, completions: 
             expression,
             preview,
             error,
+            editor_mode,
             ..
         } => {
-            let mut lines = vec![
-                Line::raw("Template ({name} {stem} {ext} {n}) or s/pattern/replacement/:"),
-                Line::styled(
-                    format!("{expression}\u{2588}"),
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::raw(""),
-            ];
+            let mut lines = if *editor_mode {
+                vec![Line::raw("Planned renames from $EDITOR:"), Line::raw("")]
+            } else {
+                vec![
+                    Line::raw("Template ({name} {stem} {ext} {n}) or s/pattern/replacement/:"),
+                    Line::styled(
+                        format!("{expression}\u{2588}"),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                ]
+            };
             if let Some(error) = error {
                 lines.push(Line::styled(
                     error.clone(),
@@ -399,10 +405,19 @@ pub fn render(frame: &mut Frame, modal: &ModalState, theme: Theme, completions: 
                 }
             }
             lines.push(Line::styled(
-                "Enter apply · Esc cancel · Ctrl+U clear",
+                if *editor_mode {
+                    "Enter apply · Esc cancel"
+                } else {
+                    "Enter apply · Esc cancel · Ctrl+U clear"
+                },
                 Style::default().fg(theme.muted),
             ));
-            ("Batch rename (marked entries)", lines)
+            let title = if *editor_mode {
+                "Bulk rename ($EDITOR)"
+            } else {
+                "Batch rename (marked entries)"
+            };
+            (title, lines)
         }
     };
 

@@ -113,13 +113,7 @@ pub fn parse_porcelain_status(output: &[u8], root: &Path) -> HashMap<PathBuf, Gi
             GitStatus::Untracked
         } else if matches!(
             (x, y),
-            (b'D', b'D')
-                | (b'A', b'U')
-                | (b'U', b'D')
-                | (b'U', b'A')
-                | (b'D', b'U')
-                | (b'A', b'A')
-                | (b'U', b'U')
+            (b'D' | b'U', b'D') | (b'A' | b'D' | b'U', b'U') | (b'U' | b'A', b'A')
         ) || x == b'U'
             || y == b'U'
         {
@@ -324,11 +318,11 @@ impl GitWorker {
             .name("git-worker".into())
             .spawn(move || {
                 worker_loop(
-                    wake_rx,
-                    thread_slot,
-                    result_tx,
-                    thread_generation,
-                    thread_stop,
+                    &wake_rx,
+                    &thread_slot,
+                    &result_tx,
+                    &thread_generation,
+                    &thread_stop,
                 )
             })
             .expect("failed to spawn git worker thread");
@@ -350,7 +344,7 @@ impl GitWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(GitRequest {
                 generation,
                 dir: dir.to_path_buf(),
@@ -378,7 +372,7 @@ impl GitWorker {
             let mut slot = self
                 .slot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = None;
         }
         self.wake_tx.take();
@@ -401,11 +395,11 @@ impl Drop for GitWorker {
 }
 
 fn worker_loop(
-    wake_rx: Receiver<()>,
-    slot: Arc<Mutex<Option<GitRequest>>>,
-    result_tx: Sender<GitResult>,
-    current_generation: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+    wake_rx: &Receiver<()>,
+    slot: &Arc<Mutex<Option<GitRequest>>>,
+    result_tx: &Sender<GitResult>,
+    current_generation: &Arc<AtomicU64>,
+    stop: &Arc<AtomicBool>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -413,7 +407,9 @@ fn worker_loop(
         }
         loop {
             let request = {
-                let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut slot = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
             let Some(request) = request else {
@@ -431,7 +427,7 @@ fn worker_loop(
                 dir: request.dir,
                 statuses,
             };
-            if !send_git_result(&result_tx, message, &stop, &current_generation) {
+            if !send_git_result(result_tx, message, stop, current_generation) {
                 return;
             }
         }

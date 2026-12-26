@@ -11,7 +11,7 @@ explicit manual checklist.
 | Unit & integration tests | inline `#[cfg(test)]` modules in `src/` | Pure logic, filesystem operations with `tempfile`, previews, config, themes, handlers, terminal helpers |
 | Shared test utilities | `src/test_support.rs` | `Fixture` builders, deterministic perms/content, app settling, `WorkerGate` deterministic worker gates, `FakePreviewer`, snapshot rendering |
 | UI snapshots | `src/ui_snapshot_tests.rs`, `tests/snapshots/` | `ratatui` `TestBackend` layouts (wide/medium/narrow/tabs), status bar indicators, modals, viewers, help, search |
-| Property & fuzz-ish tests | `src/property_tests.rs` | Sorting invariants, filter case-insensitivity, lexical path normalization, arbitrary/truncated config text, arbitrary malformed image/archive/PDF bytes |
+| Property & fuzz-ish tests | `src/property_tests.rs` | Sorting invariants, filter case-insensitivity, lexical path normalization, placeholder shell quoting, config/key-chord/command/git-porcelain/ripgrep/trashinfo/session/journal/batch-rename/hex-query parsers, and malformed image/archive/PDF bytes |
 | PTY smoke tests | `tests/common/mod.rs`, `tests/pty_smoke.rs` | Real binary under a pseudoterminal (`TERM=xterm-256color`): startup latency, navigation, exit modes, editor round-trip, resize, signals, halfblock image fallback, no DSR/Kitty escape regressions |
 | tmux integration tests | `tests/tmux_integration.rs` | Real binary inside a private tmux server: startup latency, image fallback, editor round-trip, resize, SIGTERM exit |
 | Documentation consistency | `src/docs_tests.rs` | CLI flags match `--help`/README/man page; keybinding actions/defaults/descriptions match `docs/KEYBINDINGS.md`; config keys/roles/env vars match `docs/CONFIG.md`; all documented TOML examples parse; local doc links resolve |
@@ -32,6 +32,7 @@ Focused runs:
 ```bash
 cargo test ui_snapshot
 cargo test property_tests
+PROPTEST_CASES=512 cargo test property_tests   # raise case count locally (CI uses 64)
 cargo test --test pty_smoke -- --nocapture
 cargo test --test tmux_integration -- --nocapture --test-threads=1
 cargo test docs_tests
