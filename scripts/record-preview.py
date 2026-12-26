@@ -6,6 +6,7 @@ Requires: tmux, python3, pyte, Pillow (pip install pyte pillow), Liberation font
 Usage: python3 scripts/record-preview.py target/release/kuro docs/preview.gif
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,10 @@ import pyte
 from PIL import Image, ImageDraw, ImageFont
 
 SESSION = "kuro-preview"
-COLS, ROWS = 120, 34
-DEMO_ROOT = "/tmp/kuro-preview-root"
-PROJECT = os.path.join(DEMO_ROOT, "kuro-demo")
+COLS, ROWS = 124, 34
+DEMO_ROOT = "/tmp/demo"
+PROJECT = os.path.join(DEMO_ROOT, "kuro")
+DEMO_CONFIG = "/tmp/kuro-preview-config.toml"
 
 # Catppuccin Mocha palette used for the terminal's 16 ANSI colors.
 ANSI16 = [
@@ -92,7 +94,8 @@ def prepare_demo():
             "    }\n\n"
             "    pub fn next(&mut self, len: usize) {\n"
             "        if len > 0 {\n"
-            "            self.selected = (self.selected + 1) % len;\n"
+            "            let next = self.selected + 1;\n"
+            "            self.selected = next % len;\n"
             "        }\n"
             "    }\n"
             "}\n"
@@ -133,11 +136,11 @@ def prepare_demo():
         ),
         "README.md": (
             "# kuro demo\n\n"
-            "A tiny project used to record the README animation.\n\n"
+            "Fast terminal-native file manager.\n\n"
             "## Features\n\n"
             "- three panes: parent, current, preview\n"
             "- syntax-highlighted previews\n"
-            "- marks, tabs, undo/redo\n"
+            "- marks, tabs, dir sizes, undo/redo\n"
         ),
         "docs/guide.md": (
             "# Guide\n\n"
@@ -148,6 +151,28 @@ def prepare_demo():
     for rel, content in files.items():
         with open(os.path.join(PROJECT, rel), "w") as fh:
             fh.write(content)
+
+    with open(DEMO_CONFIG, "w") as fh:
+        fh.write("version = 2\n\n[git]\nshow_status = true\n")
+
+    # Initialize a tiny git repo so status badges (M / ?) appear in the demo.
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "kuro",
+        "GIT_AUTHOR_EMAIL": "kuro@example.com",
+        "GIT_COMMITTER_NAME": "kuro",
+        "GIT_COMMITTER_EMAIL": "kuro@example.com",
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=PROJECT, check=True, env=git_env)
+    subprocess.run(
+        ["git", "add", "Cargo.toml", "README.md", "docs/guide.md", "src/"],
+        cwd=PROJECT,
+        check=True,
+        env=git_env,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=PROJECT, check=True, env=git_env)
+    with open(os.path.join(PROJECT, "src/app.rs"), "a") as fh:
+        fh.write("\n// Ready for async previews.\n")
 
 
 class Recorder:
@@ -162,7 +187,10 @@ class Recorder:
         raw = subprocess.check_output(
             ["tmux", "capture-pane", "-t", SESSION, "-e", "-p"]
         ).decode("utf-8", "replace")
-        text = rewrite_ansi("\r\n".join(raw.split("\n")))
+        # `tmux capture-pane -p` appends a trailing newline; strip it so pyte
+        # does not scroll row 0 (the top pane border and titles) off-screen.
+        lines = raw.splitlines()[:ROWS]
+        text = rewrite_ansi("\r\n".join(lines))
         screen = pyte.Screen(COLS, ROWS)
         stream = pyte.Stream(screen)
         stream.feed(text)
@@ -227,7 +255,7 @@ def main():
         str(COLS),
         "-y",
         str(ROWS),
-        f"cd {PROJECT}/src && TERM=xterm-256color {binary}",
+        f"cd {PROJECT}/src && TERM=xterm-256color {binary} --config {DEMO_CONFIG}",
     )
     time.sleep(0.7)
     rec = Recorder()
@@ -236,15 +264,16 @@ def main():
     def wait(seconds):
         time.sleep(seconds)
 
-    wait(0.45)
+    wait(0.55)
     send("j"); wait(0.6)          # app.rs -> config.rs
     send("j"); wait(0.6)          # -> main.rs
     send("h"); wait(0.6)          # parent: src selected
+    send("z"); wait(0.75)         # toggle recursive dir sizes
     send("j"); wait(0.55)         # Cargo.toml
     send("j"); wait(0.55)         # notes.txt
     send("j"); wait(0.65)         # README.md
     send("/"); wait(0.25)
-    send("-l", "re"); wait(0.6)   # filter: README.md only
+    send("-l", "re"); wait(0.65)  # filter: README.md only
     send("Escape"); wait(0.55)
     send("f"); wait(0.25)
     send("-l", "main"); wait(0.25)
@@ -312,6 +341,10 @@ BOX_SEGMENTS = {
     "┐": ("l", "d"),
     "└": ("r", "u"),
     "┘": ("l", "u"),
+    "╭": ("r", "d"),
+    "╮": ("l", "d"),
+    "╰": ("r", "u"),
+    "╯": ("l", "u"),
     "├": ("u", "d", "r"),
     "┤": ("u", "d", "l"),
     "┬": ("l", "r", "d"),
