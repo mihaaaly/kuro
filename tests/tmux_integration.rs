@@ -311,7 +311,7 @@ fn tmux_bulk_rename_editor_round_trip_restores_tui() {
     let script = tmp.path().join("bulk-editor.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nsed -i 's/one.txt/uno.txt/; s/two.txt/dos.txt/' \"$1\"\n",
+        "#!/bin/sh\nsed 's/one.txt/uno.txt/; s/two.txt/dos.txt/' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

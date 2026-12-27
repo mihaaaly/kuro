@@ -2908,7 +2908,7 @@ fn bulk_rename_editor_flow_applies_renames_and_undoes_cleanly() {
     let script = tmp.path().join("fake-editor.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nsed -i 's/alpha.txt/first.txt/; s/beta.txt/second.txt/' \"$1\"\n",
+        "#!/bin/sh\nsed 's/alpha.txt/first.txt/; s/beta.txt/second.txt/' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
