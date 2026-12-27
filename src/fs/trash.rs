@@ -1,16 +1,22 @@
 //! Freedesktop-style desktop trash support with reversible move records.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, OpenOptions};
+#[cfg(not(target_os = "macos"))]
+use std::fs::DirBuilder;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::CrossDeviceTrash;
-use crate::fs::{lexical_normalize, mounts};
+use crate::fs::lexical_normalize;
+#[cfg(not(target_os = "macos"))]
+use crate::fs::mounts;
 
 /// Record of a single file or directory moved into the trash, sufficient for
 /// undo/restore.
@@ -57,6 +63,7 @@ pub struct ResolvedTrashRoot {
 
 pub const MAX_TRASH_LISTINGS: usize = 5000;
 const MAX_TRASH_INFO_BYTES: u64 = 64 * 1024;
+#[cfg(not(target_os = "macos"))]
 const STICKY_BIT: u32 = 0o1000;
 
 /// Infers the mount top-directory from a standard per-mount trash root path
@@ -132,6 +139,7 @@ pub fn list_trash_all(roots: &[ResolvedTrashRoot]) -> io::Result<Vec<TrashListin
 /// currently mounted filesystems (Linux only; returns only `home_trash` on
 /// other platforms).
 pub fn discover_trash_roots(home_trash: &Path) -> Vec<ResolvedTrashRoot> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut roots = vec![ResolvedTrashRoot {
         root: home_trash.to_path_buf(),
         topdir: None,

@@ -243,7 +243,7 @@ impl AppState {
         let cwd = self.tab().cwd.clone();
         let entry = self
             .selected_entry()
-            .map_or_else(|| cwd, |entry| entry.path.clone());
+            .map_or(cwd, |entry| entry.path.clone());
         let selected = self.marked_or_selected_paths();
         self.action_for_command(&action.command, entry, selected)
     }

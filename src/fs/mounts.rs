@@ -2,13 +2,16 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::fs::lexical_normalize;
 
 /// Upper bound on bytes read from `/proc/self/mountinfo`.
+#[cfg(target_os = "linux")]
 const MAX_MOUNTINFO_BYTES: u64 = 1024 * 1024;
 
 /// Returns the Unix device ID (`st_dev`) for `path` (following symlinks).
@@ -19,10 +22,12 @@ pub fn device_id(path: &Path) -> io::Result<u64> {
 /// Returns the Unix device ID (`st_dev`) of `path` or its nearest existing
 /// ancestor directory. Useful for probing a target directory (such as the home
 /// trash) that may not have been created yet.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn device_id_or_ancestor(path: &Path) -> io::Result<u64> {
     device_id_or_ancestor_with(path, device_id)
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn device_id_or_ancestor_with<F>(path: &Path, mut dev_of: F) -> io::Result<u64>
 where
     F: FnMut(&Path) -> io::Result<u64>,
@@ -99,6 +104,7 @@ where
 /// Returns mounted non-pseudo filesystem mount points on Linux by reading
 /// `/proc/self/mountinfo` (bounded). Returns an empty list on non-Linux
 /// platforms or if `/proc/self/mountinfo` cannot be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn list_mount_points() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -123,6 +129,7 @@ pub fn list_mount_points() -> Vec<PathBuf> {
 
 /// Parses Linux `/proc/self/mountinfo` content into unique non-pseudo mount
 /// points.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_mountinfo(text: &str) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut mounts = Vec::new();
@@ -162,6 +169,7 @@ pub fn parse_mountinfo(text: &str) -> Vec<PathBuf> {
     mounts
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_pseudo_fs(fs_type: &str) -> bool {
     fs_type.starts_with("cgroup")
         || matches!(
@@ -197,6 +205,7 @@ fn is_pseudo_fs(fs_type: &str) -> bool {
         )
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn unescape_mountinfo_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
